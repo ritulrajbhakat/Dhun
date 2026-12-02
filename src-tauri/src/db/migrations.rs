@@ -412,6 +412,128 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         info!("Migration v7 applied successfully.");
     }
 
+    if current_version < 8 {
+        info!("Applying DHUN schema migration v8 (Party size, attendee counts, target cache capacity, and 11-stage submission lifecycle)...");
+        // Safe forward-compatible column additions to local_party_rooms
+        let _ = conn.execute("ALTER TABLE local_party_rooms ADD COLUMN party_size TEXT NOT NULL DEFAULT '1-5'", []);
+        let _ = conn.execute("ALTER TABLE local_party_rooms ADD COLUMN attendee_count INTEGER NOT NULL DEFAULT 1", []);
+        let _ = conn.execute("ALTER TABLE local_party_rooms ADD COLUMN target_cache_capacity INTEGER NOT NULL DEFAULT 25", []);
+        let _ = conn.execute("ALTER TABLE local_party_rooms ADD COLUMN music_style TEXT", []);
+
+        // Safe forward-compatible column addition to local_room_submissions
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN lifecycle_stage TEXT NOT NULL DEFAULT 'recommended'", []);
+
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (8, ?1, 'Party sizing, dynamic cache capacity, and granular submission lifecycle')",
+            params![now],
+        )?;
+        info!("Migration v8 applied successfully.");
+    }
+
+    if current_version < 9 {
+        info!("Applying DHUN schema migration v9 (Rolling queue protection, pairwise transition plans, transition outcomes, and hook exposure tracking)...");
+        // 1. Safe column additions to local_room_submissions
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN queue_position INTEGER", []);
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN is_opening_sequence INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN is_protected INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN is_vetoed INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN vetoed_at INTEGER", []);
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN meaningful_exposure_sec REAL NOT NULL DEFAULT 0.0", []);
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN hook_exposure_sec REAL NOT NULL DEFAULT 0.0", []);
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN listening_seconds REAL NOT NULL DEFAULT 0.0", []);
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN active_deck_id INTEGER", []);
+        let _ = conn.execute("ALTER TABLE local_room_submissions ADD COLUMN cache_lock_count INTEGER NOT NULL DEFAULT 0", []);
+
+        // 2. Tables for pairwise transition plans & outcome feedback
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pairwise_transition_plans (
+                id TEXT PRIMARY KEY NOT NULL,
+                room_id TEXT NOT NULL,
+                from_submission_id TEXT NOT NULL,
+                to_submission_id TEXT NOT NULL,
+                from_cue_out_sec REAL NOT NULL,
+                to_cue_in_sec REAL NOT NULL,
+                primary_technique TEXT NOT NULL,
+                primary_duration_sec REAL NOT NULL,
+                alternative_techniques_json TEXT NOT NULL DEFAULT '[]',
+                tempo_compatibility REAL NOT NULL,
+                beatgrid_confidence REAL NOT NULL,
+                downbeat_aligned INTEGER NOT NULL DEFAULT 0,
+                beat_phase_aligned INTEGER NOT NULL DEFAULT 0,
+                transient_aligned INTEGER NOT NULL DEFAULT 0,
+                phrase_compatible INTEGER NOT NULL DEFAULT 0,
+                vocal_overlap_safe INTEGER NOT NULL DEFAULT 1,
+                energy_progression TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                is_safe_beatmix INTEGER NOT NULL DEFAULT 1,
+                fallback_technique TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pw_plans_room ON pairwise_transition_plans(room_id);
+            CREATE INDEX IF NOT EXISTS idx_pw_plans_pair ON pairwise_transition_plans(from_submission_id, to_submission_id);
+
+            CREATE TABLE IF NOT EXISTS transition_outcomes (
+                id TEXT PRIMARY KEY NOT NULL,
+                room_id TEXT NOT NULL,
+                from_submission_id TEXT NOT NULL,
+                to_submission_id TEXT NOT NULL,
+                planned_technique TEXT NOT NULL,
+                actual_technique TEXT NOT NULL,
+                planned_duration_sec REAL NOT NULL,
+                actual_duration_sec REAL NOT NULL,
+                beat_alignment_maintained INTEGER NOT NULL DEFAULT 1,
+                vocal_phrase_cut INTEGER NOT NULL DEFAULT 0,
+                interrupted INTEGER NOT NULL DEFAULT 0,
+                interruption_reason TEXT,
+                host_skipped INTEGER NOT NULL DEFAULT 0,
+                error_detail TEXT,
+                confidence REAL NOT NULL,
+                feedback_score REAL NOT NULL DEFAULT 1.0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tx_outcomes_room ON transition_outcomes(room_id);
+            CREATE INDEX IF NOT EXISTS idx_tx_outcomes_pair ON transition_outcomes(from_submission_id, to_submission_id);
+            "
+        )?;
+
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (9, ?1, 'Rolling queue protection, pairwise transition plans, transition outcomes, and hook exposure tracking')",
+            params![now],
+        )?;
+        info!("Migration v9 applied successfully.");
+    }
+
+    if current_version < 10 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS dj_party_adaptations (
+                id TEXT PRIMARY KEY NOT NULL,
+                room_id TEXT NOT NULL,
+                adaptation_type TEXT NOT NULL,
+                parameter_name TEXT NOT NULL,
+                previous_value REAL NOT NULL,
+                new_value REAL NOT NULL,
+                delta REAL NOT NULL,
+                bounded_min REAL NOT NULL,
+                bounded_max REAL NOT NULL,
+                trigger_event TEXT NOT NULL,
+                evidence_detail TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_dj_adapt_room ON dj_party_adaptations(room_id);
+            CREATE INDEX IF NOT EXISTS idx_dj_adapt_param ON dj_party_adaptations(room_id, parameter_name);
+            "
+        )?;
+
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (10, ?1, 'Party continuous improvement adaptations, bounded learning parameters, and evidence logging')",
+            params![now],
+        )?;
+        info!("Migration v10 applied successfully.");
+    }
+
     Ok(())
 }
 

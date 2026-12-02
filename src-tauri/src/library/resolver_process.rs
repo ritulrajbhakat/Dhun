@@ -13,7 +13,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use anyhow::{anyhow, Result};
@@ -44,36 +44,55 @@ pub fn discover_resolver_dir() -> Result<PathBuf> {
         }
     }
 
+    if let Ok(ws_str) = std::env::var("DHUN_WORKSPACE_ROOT") {
+        let p = PathBuf::from(ws_str.trim()).join("resolver-service");
+        if p.exists() && p.join("app.py").exists() {
+            return Ok(p);
+        }
+    }
+
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
 
-    // 2. Relative to current working directory
+    // 2. Relative to current working directory and its parents (up to 5 levels)
     if let Ok(cwd) = std::env::current_dir() {
-        candidate_dirs.push(cwd.join("resolver-service"));
-        candidate_dirs.push(cwd.join("dhun").join("resolver-service"));
-        if let Some(parent) = cwd.parent() {
-            candidate_dirs.push(parent.join("resolver-service"));
-            candidate_dirs.push(parent.join("dhun").join("resolver-service"));
+        let mut curr = Some(cwd.as_path());
+        for _ in 0..6 {
+            if let Some(dir) = curr {
+                candidate_dirs.push(dir.join("resolver-service"));
+                candidate_dirs.push(dir.join("dhun").join("resolver-service"));
+                curr = dir.parent();
+            } else {
+                break;
+            }
         }
     }
 
     // 3. Relative to current executable location (e.g. installed target/release or C:\Program Files\DHUN)
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
-            candidate_dirs.push(exe_dir.join("resolver-service"));
-            candidate_dirs.push(exe_dir.join("resources").join("resolver-service"));
-            if let Some(p1) = exe_dir.parent() {
-                candidate_dirs.push(p1.join("resolver-service"));
-                if let Some(p2) = p1.parent() {
-                    candidate_dirs.push(p2.join("resolver-service"));
-                    candidate_dirs.push(p2.join("dhun").join("resolver-service"));
+            let mut curr = Some(exe_dir);
+            for _ in 0..6 {
+                if let Some(dir) = curr {
+                    candidate_dirs.push(dir.join("resolver-service"));
+                    candidate_dirs.push(dir.join("resources").join("resolver-service"));
+                    candidate_dirs.push(dir.join("dhun").join("resolver-service"));
+                    curr = dir.parent();
+                } else {
+                    break;
                 }
             }
         }
     }
 
-    // 4. OS-specific user data / installation directories
+    // 4. OS-specific user data / profile / installation directories
     #[cfg(target_os = "windows")]
     {
+        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+            let p = PathBuf::from(user_profile);
+            candidate_dirs.push(p.join(".gemini").join("antigravity-ide").join("scratch").join("dhun").join("resolver-service"));
+            candidate_dirs.push(p.join(".gemini").join("antigravity-ide").join("scratch").join("resolver-service"));
+            candidate_dirs.push(p.join("dhun").join("resolver-service"));
+        }
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             candidate_dirs.push(PathBuf::from(local_app_data).join("DHUN").join("resolver-service"));
         }
@@ -257,20 +276,30 @@ impl ResolverSupervisor {
         supervisor.spawn_process()?;
 
         // 4. Await readiness
-        supervisor.wait_for_health(Duration::from_secs(15)).await?;
+        supervisor.wait_for_health(Duration::from_secs(30)).await?;
 
         Ok(supervisor)
     }
 
     /// Spawns the uvicorn child process redirecting stdout/stderr to the application log.
     fn spawn_process(&mut self) -> Result<()> {
-        let log_file = OpenOptions::new()
+        let (stdout_cfg, stderr_cfg) = match OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.config.log_path)
-            .map_err(|e| anyhow!("Failed to open resolver log file {:?}: {}", self.config.log_path, e))?;
-
-        let err_file = log_file.try_clone().map_err(|e| anyhow!("Failed to clone log file handle: {}", e))?;
+        {
+            Ok(log_file) => {
+                let err_file = log_file.try_clone().ok();
+                (
+                    Stdio::from(log_file),
+                    err_file.map(Stdio::from).unwrap_or_else(Stdio::null),
+                )
+            }
+            Err(e) => {
+                warn!("Cannot write to resolver log file {:?}: {}. Falling back to null IO.", self.config.log_path, e);
+                (Stdio::null(), Stdio::null())
+            }
+        };
 
         let mut cmd = Command::new(&self.config.python_exe);
         let current_pid = std::process::id();
@@ -284,8 +313,8 @@ impl ResolverSupervisor {
             .arg(&self.config.host)
             .arg("--port")
             .arg(self.config.port.to_string())
-            .stdout(log_file)
-            .stderr(err_file);
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg);
 
         // Windows: Hide terminal window popup
         #[cfg(windows)]

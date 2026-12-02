@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod downloader;
+pub mod helper_process;
 pub mod ingest;
 pub mod pipeline;
 pub mod resolver;
@@ -9,6 +10,7 @@ pub mod youtube;
 
 pub use cache::*;
 pub use downloader::*;
+pub use helper_process::*;
 pub use ingest::*;
 pub use pipeline::*;
 pub use resolver::*;

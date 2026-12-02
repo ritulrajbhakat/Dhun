@@ -72,6 +72,7 @@ export interface TrackDecisionInput {
   artist: string;
   durationSec: number;
   currentPosSec: number;
+  cueInSec?: number;
   bpm?: number | null;
   camelotKey?: string | null;
   overallEnergy?: number | null;
@@ -480,15 +481,28 @@ export function planDjTransition(
     inGenres.length > 0 &&
     !outGenres.some((og) => inGenres.some((ig) => og.toLowerCase() === ig.toLowerCase()));
 
-  // Select outgoing exit phrase boundary (protecting build-ups & hooks!)
+  // Enforce meaningful listening exposure: outgoing track must play for at least ~10-15s before mix-out
+  const minListeningExposure = Math.max(
+    10.0,
+    Math.min(
+      12.0,
+      outgoing.durationSec > 20.0 ? outgoing.durationSec - 8.0 : outgoing.durationSec * 0.5
+    )
+  );
+  const minEarliestExitSec = Math.min(
+    Math.max(outgoing.currentPosSec + minListeningExposure, (outgoing.cueInSec ?? 0) + minListeningExposure),
+    Math.max(1.0, outgoing.durationSec - 3.0)
+  );
+
+  // Select outgoing exit phrase boundary (protecting build-ups, hooks & meaningful exposure!)
   const outSections = outgoing.sections || [];
-  const upcomingOut = outSections.filter((s) => s.end_ms / 1000 > outgoing.currentPosSec + 2.0);
+  const upcomingOut = outSections.filter((s) => s.end_ms / 1000 > minEarliestExitSec + 1.0);
   const activeOut = outSections.find(
     (s) => outgoing.currentPosSec >= s.start_ms / 1000 && outgoing.currentPosSec < s.end_ms / 1000
   );
   const protectingBuild = Boolean(activeOut && activeOut.section_type === 'build' && (activeOut.confidence ?? 0) >= 0.55);
 
-  let outMixOutSec = Math.max(outgoing.currentPosSec + 1.0, outgoing.durationSec - 8.0);
+  let outMixOutSec = Math.max(minEarliestExitSec, outgoing.durationSec - 8.0);
   let outSectionType = 'phrase';
   let outVocalAct = 0.45;
   let outEnergy = outgoing.overallEnergy ?? 0.7;
@@ -500,7 +514,7 @@ export function planDjTransition(
       const sType = sec.section_type || sec.sectionType || 'phrase';
       const startMs = sec.start_ms ?? sec.startMs ?? 0;
       const endMs = sec.end_ms ?? sec.endMs ?? (outgoing.durationSec * 1000);
-      const st = Math.max(outgoing.currentPosSec + 1.0, startMs / 1000);
+      const st = Math.max(minEarliestExitSec, startMs / 1000);
       const en = Math.min(outgoing.durationSec, endMs / 1000);
       if (sType === 'build') {
         const nextSec = upcomingOut[i + 1] as any;
@@ -510,37 +524,37 @@ export function planDjTransition(
         }
       }
       let sc = 0;
-      let exitPt = st;
+      let exitPt = Math.max(minEarliestExitSec, st);
       switch (sType) {
         case 'outro':
           sc += 5.0;
-          exitPt = st;
+          exitPt = Math.max(minEarliestExitSec, st);
           break;
         case 'breakdown':
           sc += 4.2;
-          exitPt = st;
+          exitPt = Math.max(minEarliestExitSec, st);
           break;
         case 'instrumental':
         case 'groove':
           sc += 3.8;
-          exitPt = st;
+          exitPt = Math.max(minEarliestExitSec, st);
           break;
         case 'chorus':
         case 'peak':
           sc += 3.4;
-          exitPt = Math.max(st, en - 8.0);
+          exitPt = Math.max(minEarliestExitSec, Math.max(st, en - 8.0));
           break;
         case 'drop':
           sc += 2.6;
-          exitPt = Math.max(st, en - 4.0);
+          exitPt = Math.max(minEarliestExitSec, Math.max(st, en - 4.0));
           break;
         case 'verse':
           sc += 2.2;
-          exitPt = Math.max(st, Math.min(en, outgoing.durationSec - 4.0));
+          exitPt = Math.max(minEarliestExitSec, Math.min(en, outgoing.durationSec - 4.0));
           break;
         default:
           sc += 1.5;
-          exitPt = st;
+          exitPt = Math.max(minEarliestExitSec, st);
       }
       if (outgoing.durationSec - exitPt < 2.0) sc -= 2.5;
       const vocalAct = sec.vocal_activity ?? sec.vocalActivity ?? 0.45;
@@ -935,16 +949,20 @@ export function planDjTransition(
   const durationSec = audioCrossfadeSec;
 
   // Snap scheduled execution time to nearest outgoing downbeat when beatgrid or downbeat is confident
-  let scheduledExecutionSec = Math.min(
-    Math.max(outgoing.currentPosSec, outgoing.durationSec - durationSec),
-    Math.max(outgoing.currentPosSec, outMixOutSec)
+  // Enforcing meaningful listening exposure (> 10-15s) so the track never cuts out prematurely!
+  let scheduledExecutionSec = Math.max(
+    minEarliestExitSec,
+    Math.min(
+      Math.max(outgoing.currentPosSec, outgoing.durationSec - durationSec),
+      outMixOutSec
+    )
   );
   let beatAlignmentOffsetSec = 0;
 
   if ((downbeatConfidence >= 0.50 || beatgridConfidence >= 0.50) && outgoing.timingProfile?.downbeat_timestamps_ms?.length) {
     const targetMs = Math.round(scheduledExecutionSec * 1000);
     const futureDownbeats = outgoing.timingProfile.downbeat_timestamps_ms.filter(
-      (ms) => ms / 1000 >= outgoing.currentPosSec
+      (ms) => ms / 1000 >= Math.max(outgoing.currentPosSec, minEarliestExitSec - 1.0)
     );
     if (futureDownbeats.length > 0) {
       let nearest = futureDownbeats[0];
@@ -1148,6 +1166,12 @@ export class TransitionTimelineScheduler {
     if (!this.activePlan || this.activePlan.status !== 'planned') return 'none';
     const target = this.activePlan.scheduled_execution_sec;
     const remaining = Math.max(0, outgoingDurationSec - outgoingPosSec);
+
+    // Meaningful exposure policy: never cut away before at least 10s of listening exposure
+    // unless the entire track duration is shorter than 12s.
+    if (outgoingPosSec < Math.min(10.0, outgoingDurationSec - 2.0)) {
+      return 'wait';
+    }
 
     // If preparation finished late and we already passed target by > 1.5s while plenty of track remains, replan!
     if (outgoingPosSec > target + 1.5 && remaining > this.activePlan.duration_sec + 4.0) {

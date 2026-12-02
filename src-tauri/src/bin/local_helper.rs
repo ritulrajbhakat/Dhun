@@ -9,8 +9,8 @@ use dhun_lib::db::Database;
 use dhun_lib::library::resolver::{validate_loopback_resolver_url, AuthorizedResolverConfig};
 use dhun_lib::library::resolver_process::ResolverSupervisor;
 use dhun_lib::network::local_helper_routes::{
-    create_local_helper_router, start_intake_queue_worker, LocalHelperState,
-    DEFAULT_LOCAL_HELPER_PORT,
+    create_local_helper_router, start_intake_queue_worker, start_replenishment_scheduler,
+    LocalHelperState, DEFAULT_LOCAL_HELPER_PORT,
 };
 use dhun_lib::sync::MetadataSyncManager;
 
@@ -19,12 +19,22 @@ use dhun_lib::sync::MetadataSyncManager;
 /// - macOS:   `$HOME/Library/Application Support/DHUN/helper`
 /// - Linux:   `$XDG_DATA_HOME/dhun/helper` or `$HOME/.local/share/dhun/helper`
 fn resolve_default_helper_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("DHUN_HELPER_DATA_DIR") {
+        let p = PathBuf::from(override_dir.trim());
+        if fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let p = PathBuf::from(local_app_data).join("DHUN").join("helper");
             if fs::create_dir_all(&p).is_ok() {
-                return p;
+                let test_probe = p.join(".write_test");
+                if fs::write(&test_probe, b"ok").is_ok() {
+                    let _ = fs::remove_file(&test_probe);
+                    return p;
+                }
             }
         }
     }
@@ -98,13 +108,25 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| default_data_dir.join("dhun_local_helper.db"));
+        .unwrap_or_else(|| {
+            let local_cur = PathBuf::from("dhun_local_helper.db");
+            if local_cur.exists() {
+                return local_cur;
+            }
+            default_data_dir.join("dhun_local_helper.db")
+        });
 
     let cache_dir = std::env::var("DHUN_CACHE_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| default_data_dir.join("temp_cache"));
+        .unwrap_or_else(|| {
+            let local_cache = PathBuf::from("cache");
+            if local_cache.exists() {
+                return local_cache;
+            }
+            default_data_dir.join("temp_cache")
+        });
 
     if let Some(parent) = db_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -251,6 +273,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Start persistent asynchronous submission intake worker (recovers interrupted jobs automatically)
     let _intake_worker = start_intake_queue_worker(state.clone());
+    // Start autonomous continuous replenishment scheduler (maintains party reserve capacity)
+    let _replenishment_scheduler = start_replenishment_scheduler(state.clone());
 
     info!("Host Loopback API:        http://127.0.0.1:{}", port);
     match state.current_lan_ip() {

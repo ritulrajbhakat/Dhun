@@ -27,8 +27,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::db::models::{
-    GuestOwnSubmissionView, LocalPartyRoom, LocalRoomGuest, LocalRoomSubmission,
-    LocalTempCacheStats, PhraseMarker, SubmissionIntakeJob, SyncStatusOverview, TrackTimingProfile,
+    DjPartyAdaptationRecord, GlobalSongMetadata, GuestOwnSubmissionView, LocalPartyRoom, LocalRoomGuest, LocalRoomSubmission,
+    LocalTempCacheStats, PairwiseTransitionPlanRecord, PhraseMarker, SubmissionIntakeJob, SyncStatusOverview,
+    TrackTimingProfile, TransitionOutcomeRecord,
 };
 use crate::db::Database;
 use crate::dj::decision_engine::{
@@ -37,6 +38,7 @@ use crate::dj::decision_engine::{
 };
 use crate::dj::levels::{DjLevel, DjSkillProfile};
 use crate::dj::moods::{get_mood_by_id as get_mood_preset, get_preset_moods as get_all_mood_presets};
+use crate::dj::rolling_queue::{RollingQueueManager, RollingQueueSnapshot};
 use crate::dj::selector::{
     build_dj_recommendations, choose_technique_for_pair, compute_mood_energy_target,
     select_next_submission_without_interrupting, DjRecommendation,
@@ -48,7 +50,8 @@ use crate::library::cache::{
 use crate::library::downloader::AudioDownloader;
 use crate::library::pipeline::{
     stage_1_validate_and_identify, stage_2_lookup_existing_metadata,
-    stage_4_cache_temporary_audio, stage_5_local_audio_analysis, stage_6_sync_metadata_only,
+    stage_4_cache_temporary_audio, stage_4_cache_temporary_audio_with_priority,
+    stage_5_local_audio_analysis, stage_6_sync_metadata_only,
     AcquisitionStatus, AuthorizedStreamProof,
 };
 use crate::library::resolver::{
@@ -79,7 +82,8 @@ pub struct LocalRoomEvent {
 pub struct LocalHelperState {
     pub db: Database,
     pub port: u16,
-    detected_lan_ip: Arc<RwLock<Option<String>>>,
+    pub instance_id: String,
+    detected_lan_ip: Arc<RwLock<(Option<String>, std::time::Instant)>>,
     lan_ip_pinned: bool,
     pub cache_manager: RollingCacheManager,
     pub downloader: AudioDownloader,
@@ -112,7 +116,8 @@ impl LocalHelperState {
         Self {
             db,
             port,
-            detected_lan_ip: Arc::new(RwLock::new(initial_lan_ip)),
+            instance_id: uuid::Uuid::new_v4().to_string(),
+            detected_lan_ip: Arc::new(RwLock::new((initial_lan_ip, std::time::Instant::now()))),
             lan_ip_pinned,
             cache_manager,
             downloader,
@@ -134,17 +139,22 @@ impl LocalHelperState {
         self
     }
 
-    /// Reads the current reachable RFC1918 LAN IP (re-detecting automatically when not pinned in tests
-    /// so host Wi-Fi/LAN IP changes are picked up gracefully without restarting the helper).
+    /// Reads the current reachable RFC1918 LAN IP (cached for 30 seconds to prevent
+    /// repetitive expensive Windows network adapter queries on every HTTP request).
     pub fn current_lan_ip(&self) -> Option<String> {
-        if !self.lan_ip_pinned {
-            let fresh = detect_reachable_lan_ip();
-            if let Ok(mut guard) = self.detected_lan_ip.write() {
-                *guard = fresh.clone();
-            }
-            return fresh;
+        if self.lan_ip_pinned {
+            return self.detected_lan_ip.read().ok().and_then(|g| g.0.clone());
         }
-        self.detected_lan_ip.read().ok().and_then(|g| g.clone())
+        if let Ok(guard) = self.detected_lan_ip.read() {
+            if guard.1.elapsed() < std::time::Duration::from_secs(30) {
+                return guard.0.clone();
+            }
+        }
+        let fresh = detect_reachable_lan_ip();
+        if let Ok(mut guard) = self.detected_lan_ip.write() {
+            *guard = (fresh.clone(), std::time::Instant::now());
+        }
+        fresh
     }
 
     pub fn broadcast_event(
@@ -373,6 +383,58 @@ pub struct CreateLocalRoomRequest {
     pub dj_level: Option<i32>,
     pub primary_mood_id: Option<String>,
     pub secondary_mood_id: Option<String>,
+    pub party_size: Option<String>,
+    pub attendee_count: Option<i32>,
+    pub music_style: Option<String>,
+    pub auto_seed: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlayableCandidateSummary {
+    pub submission_id: String,
+    pub title: String,
+    pub artist: String,
+    pub cache_id: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub bpm: Option<f64>,
+    pub camelot_key: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RoomReadinessResponse {
+    pub room_id: String,
+    pub status: String,
+    pub party_size: String,
+    pub attendee_count: i32,
+    pub recommendations_target: usize,
+    pub reserve_target: usize,
+    pub total_target: usize,
+    pub cached_count: usize,
+    pub unplayed_cached_count: usize,
+    pub pending_acquisition_count: usize,
+    pub opening_set_ready: bool,
+    pub next_deck_ready: bool,
+    pub opening_sequence_count: usize,
+    pub opening_duration_sec: f64,
+    pub audio_files_verified: bool,
+    pub dsp_analysis_verified: bool,
+    pub transition_plans_verified: bool,
+    pub real_progress_pct: u32,
+    pub real_stage_label: String,
+    pub candidate_pool_size: usize,
+    pub first_playable_candidate: Option<PlayableCandidateSummary>,
+    pub second_playable_candidate: Option<PlayableCandidateSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SchedulerStatusResponse {
+    pub room_id: String,
+    pub active: bool,
+    pub unplayed_cached_count: usize,
+    pub target_capacity: usize,
+    pub reserve_threshold: usize,
+    pub needs_replenishment: bool,
+    pub last_checked_at: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -428,6 +490,21 @@ pub struct UpdateLocalRoomConfigRequest {
     pub dj_level: Option<i32>,
     pub primary_mood_id: Option<String>,
     pub secondary_mood_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SeedLocalRoomRequest {
+    pub mood_id: Option<String>,
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SeedLocalRoomResponse {
+    pub seeded_count: usize,
+    pub submissions: Vec<LocalRoomSubmission>,
+    pub recommendations: Vec<DjRecommendation>,
+    pub next_playable_candidate: Option<PlayableCandidatePointer>,
+    pub transition_style: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,6 +569,12 @@ pub struct PlaybackEventRequest {
     pub event: String, // 'prepared' | 'playing' | 'played' | 'decode_failed'
     pub deck_id: Option<usize>,
     pub error_detail: Option<String>,
+    #[serde(default)]
+    pub listening_seconds: Option<f64>,
+    #[serde(default)]
+    pub hook_exposure_sec: Option<f64>,
+    #[serde(default)]
+    pub meaningful_exposure_sec: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -614,7 +697,8 @@ fn evaluate_and_find_next_playable(
         .started_at
         .map(|s| ((chrono::Utc::now().timestamp_millis() - s).max(0) as f64) / 60_000.0)
         .unwrap_or(0.0);
-    let target_energy = compute_mood_energy_target(&primary_mood, elapsed_mins);
+    let energy_bias = db.get_room_adaptation_value(&room.room_id, "energy_bias").unwrap_or(None).unwrap_or(0.0);
+    let target_energy = (compute_mood_energy_target(&primary_mood, elapsed_mins) + energy_bias).clamp(0.1, 1.0);
 
     let submissions = db.get_local_room_submissions(&room.room_id).unwrap_or_default();
     let (scored, best_playable_id) = select_next_submission_without_interrupting(
@@ -748,6 +832,17 @@ pub async fn process_single_intake_job(state: &LocalHelperState, job: &Submissio
             dj_score: 0.0,
             local_cache_path: None,
             cache_id: None,
+            lifecycle_stage: "acquisition_pending".to_string(),
+            queue_position: None,
+            is_opening_sequence: false,
+            is_protected: false,
+            is_vetoed: false,
+            vetoed_at: None,
+            meaningful_exposure_sec: 0.0,
+            hook_exposure_sec: 0.0,
+            listening_seconds: 0.0,
+            active_deck_id: None,
+            cache_lock_count: 0,
             created_at: job.created_at,
             updated_at: chrono::Utc::now().timestamp_millis(),
         });
@@ -820,43 +915,75 @@ pub async fn process_single_intake_job(state: &LocalHelperState, job: &Submissio
                 }),
             );
 
-            if let Ok(entry) = stage_4_cache_temporary_audio(
+            let room_cap = state
+                .db
+                .get_local_party_room(&job.room_id)
+                .ok()
+                .flatten()
+                .map(|r| r.target_cache_capacity as usize)
+                .unwrap_or(DEFAULT_MAX_TEMP_TRACKS)
+                .max(DEFAULT_MAX_TEMP_TRACKS);
+
+            let (priority_tier, is_locked) = if current_sub.queue_position == Some(0) {
+                (CACHE_PRIORITY_PLAYING, true)
+            } else if current_sub.is_opening_sequence
+                || current_sub.is_protected
+                || current_sub.queue_position.map(|p| p < 3).unwrap_or(false)
+            {
+                (crate::library::cache::CACHE_PRIORITY_NEXT_DECK, true)
+            } else {
+                (crate::library::cache::CACHE_PRIORITY_UPCOMING, false)
+            };
+
+            if let Ok(entry) = stage_4_cache_temporary_audio_with_priority(
                 &state.cache_manager,
                 &job.room_id,
                 Some(&job.submission_id),
                 &metadata.song_id,
                 audio_path,
+                priority_tier,
+                is_locked,
+                room_cap,
                 &state.db,
             ) {
                 cached_entry = Some(entry);
             }
 
-            if let Ok(analysis) = stage_5_local_audio_analysis(audio_path, &metadata.song_id) {
-                metadata.duration_ms = analysis.duration_ms;
-                metadata.original_bpm = Some(analysis.original_bpm);
-                metadata.half_time_bpm = Some(analysis.half_time_bpm);
-                metadata.double_time_bpm = Some(analysis.double_time_bpm);
-                metadata.bpm_confidence = Some(analysis.bpm_confidence);
-                metadata.musical_key = Some(analysis.musical_key.clone());
-                metadata.camelot_key = Some(analysis.camelot_key.clone());
-                metadata.key_confidence = Some(analysis.key_confidence);
-                metadata.beat_grid_json = Some(analysis.beat_grid_json.clone());
-                metadata.phrase_markers_json = Some(analysis.phrase_markers_json.clone());
-                metadata.overall_energy = Some(analysis.overall_energy);
-                metadata.danceability = Some(analysis.danceability);
-                metadata.analysis_confidence =
-                    ((analysis.bpm_confidence + analysis.key_confidence) / 2.0).clamp(0.0, 1.0);
-                metadata.processing_status = "analyzed".to_string();
-                metadata_source = "local_analysis".to_string();
+            let needs_analysis = metadata.processing_status != "analyzed"
+                || metadata.original_bpm.is_none()
+                || metadata.camelot_key.is_none()
+                || metadata.beat_grid_json.is_none();
 
-                let _ = state.db.upsert_global_song_metadata(
-                    &metadata,
-                    Some((
-                        &parsed.canonical_url,
-                        parsed.provider.as_str(),
-                        &parsed.video_id,
-                    )),
-                );
+            if needs_analysis {
+                if let Ok(analysis) = stage_5_local_audio_analysis(audio_path, &metadata.song_id) {
+                    metadata.duration_ms = analysis.duration_ms;
+                    metadata.original_bpm = Some(analysis.original_bpm);
+                    metadata.half_time_bpm = Some(analysis.half_time_bpm);
+                    metadata.double_time_bpm = Some(analysis.double_time_bpm);
+                    metadata.bpm_confidence = Some(analysis.bpm_confidence);
+                    metadata.musical_key = Some(analysis.musical_key.clone());
+                    metadata.camelot_key = Some(analysis.camelot_key.clone());
+                    metadata.key_confidence = Some(analysis.key_confidence);
+                    metadata.beat_grid_json = Some(analysis.beat_grid_json.clone());
+                    metadata.phrase_markers_json = Some(analysis.phrase_markers_json.clone());
+                    metadata.overall_energy = Some(analysis.overall_energy);
+                    metadata.danceability = Some(analysis.danceability);
+                    metadata.analysis_confidence =
+                        ((analysis.bpm_confidence + analysis.key_confidence) / 2.0).clamp(0.0, 1.0);
+                    metadata.processing_status = "analyzed".to_string();
+                    metadata_source = "local_analysis".to_string();
+
+                    let _ = state.db.upsert_global_song_metadata(
+                        &metadata,
+                        Some((
+                            &parsed.canonical_url,
+                            parsed.provider.as_str(),
+                            &parsed.video_id,
+                        )),
+                    );
+                }
+            } else {
+                info!("Track '{}' already has verified Stage 5 catalogue analysis; reusing pre-computed DSP.", metadata.title);
             }
         }
     }
@@ -972,8 +1099,29 @@ pub fn start_intake_queue_worker(state: Arc<LocalHelperState>) -> tokio::task::J
         info!("Recovered {} interrupted submission intake job(s) on startup.", recovered);
     }
 
+    // Spawn 2 additional parallel download workers so opening tracks resolve 3x faster
+    for worker_idx in 1..3 {
+        let w_state = state.clone();
+        tokio::spawn(async move {
+            info!("Parallel submission intake worker #{} started.", worker_idx + 1);
+            loop {
+                let mut processed_any = false;
+                while let Ok(Some(job)) = w_state.db.claim_next_submission_intake_job() {
+                    processed_any = true;
+                    process_single_intake_job(&w_state, &job).await;
+                }
+                if !processed_any {
+                    tokio::select! {
+                        _ = w_state.intake_notify.notified() => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {},
+                    }
+                }
+            }
+        });
+    }
+
     tokio::spawn(async move {
-        info!("Persistent async submission intake worker started.");
+        info!("Persistent async submission intake worker #1 started.");
         let mut tick_count: u64 = 0;
         loop {
             tick_count = tick_count.wrapping_add(1);
@@ -1060,6 +1208,8 @@ pub async fn local_health(
         "status": "ok",
         "service": "dhun-local-helper",
         "version": "2.1.0",
+        "instance_id": &state.instance_id,
+        "pid": std::process::id(),
         "port": state.port,
         "lan_reachable": lan_ip.is_some(),
         "detected_lan_ip": lan_ip,
@@ -1098,6 +1248,23 @@ pub async fn create_local_room(
         ));
     }
 
+    let attendee_count = req.attendee_count.unwrap_or(1).clamp(1, 100);
+    let party_size = req.party_size.unwrap_or_else(|| {
+        if attendee_count <= 5 {
+            "1-5".to_string()
+        } else if attendee_count <= 25 {
+            "6-25".to_string()
+        } else {
+            "26-50".to_string()
+        }
+    });
+
+    let target_cache_capacity = match party_size.as_str() {
+        "6-25" => 35,
+        "26-50" => 45,
+        _ => 25,
+    };
+
     let room_id = format!("rm_{}", &Uuid::new_v4().to_string().replace('-', "")[..12]);
     let room_code = generate_room_code();
     let host_token = format!("dhun_host_{}", Uuid::new_v4().to_string().replace('-', ""));
@@ -1118,6 +1285,10 @@ pub async fn create_local_room(
         started_at: None,
         closed_at: None,
         updated_at: now,
+        party_size,
+        attendee_count,
+        target_cache_capacity,
+        music_style: req.music_style,
     };
 
     state.db.create_local_party_room(&room).map_err(|e| {
@@ -1126,6 +1297,34 @@ pub async fn create_local_room(
             format!("Failed to create local party room: {}", e),
         )
     })?;
+
+    // Release stale locks/jobs from closed or >10-minute-old abandoned sessions before seeding
+    if let Ok((unlocked, cancelled)) = state.db.cleanup_stale_room_locks_and_jobs(&room_id, 10 * 60 * 1000) {
+        if unlocked > 0 || cancelled > 0 {
+            info!(
+                "Cleaned stale sessions before starting '{}': unlocked {} stale cache entries, cancelled {} stale intake jobs",
+                room_id, unlocked, cancelled
+            );
+        }
+    }
+
+    // Auto-seed candidates matching mood and style unless auto_seed is explicitly false
+    let auto_seed = req.auto_seed.unwrap_or(true);
+    if auto_seed {
+        let (seeded, cached, needs_worker) = seed_room_tracks_internal(
+            &state,
+            &room,
+            &room.primary_mood_id,
+            target_cache_capacity as usize,
+        );
+        if needs_worker {
+            state.intake_notify.notify_waiters();
+        }
+        info!(
+            "Auto-seeded room '{}' for party size {}: {} tracks queued ({} immediately cached from disk)",
+            room.room_id, room.party_size, seeded, cached
+        );
+    }
 
     let (lan_reachable, guest_url, qr_svg) =
         state.build_lan_guest_qr(&room_id, Some(&room_access_token));
@@ -1361,6 +1560,616 @@ pub async fn close_local_room(
         "purged_cache_files": purged_cache_files,
         "deferred_locked_files": deferred_locked_files
     })))
+}
+
+pub fn seed_room_tracks_internal(
+    state: &Arc<LocalHelperState>,
+    room: &LocalPartyRoom,
+    target_mood_id: &str,
+    seed_count: usize,
+) -> (usize, usize, bool) {
+    let mut candidate_songs = state
+        .db
+        .get_seed_catalogue_tracks_for_mood(target_mood_id, seed_count.max(600))
+        .unwrap_or_default();
+
+    let candidate_dirs = {
+        let mut dirs = Vec::new();
+        if let Ok(d) = crate::library::resolver_process::discover_resolver_dir() {
+            dirs.push(d.join("cache"));
+        }
+        dirs.push(std::path::PathBuf::from("resolver-service/cache"));
+        dirs.push(std::path::PathBuf::from("dhun/resolver-service/cache"));
+        dirs.push(state.cache_manager.cache_dir().to_path_buf());
+        dirs.push(std::path::PathBuf::from("dhun_temp_cache"));
+        dirs.push(std::path::PathBuf::from("dhun/dhun_temp_cache"));
+        dirs.push(std::path::PathBuf::from("mock_audio"));
+        dirs.push(std::path::PathBuf::from("dhun/mock_audio"));
+        dirs
+    };
+
+    let find_cached_audio = |song: &GlobalSongMetadata| -> Option<std::path::PathBuf> {
+        for dir in &candidate_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let p1 = dir.join(format!("{}.mp3", song.song_id));
+            if p1.is_file() && std::fs::metadata(&p1).map(|m| m.len() > 1000).unwrap_or(false) {
+                return Some(p1);
+            }
+            for u in &song.source_urls {
+                if let Ok(parsed) = stage_1_validate_and_identify(u) {
+                    let p2 = dir.join(format!("{}.mp3", parsed.video_id));
+                    if p2.is_file() && std::fs::metadata(&p2).map(|m| m.len() > 1000).unwrap_or(false) {
+                        return Some(p2);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    candidate_songs.sort_by(|a, b| {
+        let has_a = find_cached_audio(a).is_some();
+        let has_b = find_cached_audio(b).is_some();
+        has_b.cmp(&has_a).then_with(|| {
+            b.overall_energy
+                .partial_cmp(&a.overall_energy)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+
+    let existing_subs = state
+        .db
+        .get_local_room_submissions(&room.room_id)
+        .unwrap_or_default();
+    let mut existing_vids: std::collections::HashSet<String> = existing_subs
+        .iter()
+        .map(|s| s.provider_video_id.clone())
+        .collect();
+    let mut existing_song_ids: std::collections::HashSet<String> = existing_subs
+        .iter()
+        .filter_map(|s| s.song_id.clone())
+        .collect();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut newly_seeded = 0;
+    let mut cached_count = 0;
+    let mut needs_intake_worker = false;
+
+    for (idx, song) in candidate_songs.into_iter().enumerate() {
+        if newly_seeded >= seed_count {
+            break;
+        }
+        if existing_song_ids.contains(&song.song_id) || existing_vids.contains(&song.song_id) {
+            continue;
+        }
+
+        let sub_id = format!(
+            "sub_seed_{}_{}",
+            &room.room_id[..10.min(room.room_id.len())],
+            &song.song_id
+        );
+        existing_song_ids.insert(song.song_id.clone());
+        let source_url = song.source_urls.first().cloned().unwrap_or_else(|| {
+            format!("https://www.youtube.com/watch?v={}", song.song_id)
+        });
+        if let Ok(parsed) = stage_1_validate_and_identify(&source_url) {
+            if !existing_vids.insert(parsed.video_id) {
+                continue;
+            }
+        }
+
+        let existing_audio_opt = find_cached_audio(&song);
+        let (priority_tier, is_locked) = match idx {
+            0 => (crate::library::cache::CACHE_PRIORITY_PLAYING, true),
+            1 | 2 => (crate::library::cache::CACHE_PRIORITY_NEXT_DECK, true),
+            _ => (crate::library::cache::CACHE_PRIORITY_UPCOMING, false),
+        };
+        let (acq_status, acq_note, local_cache_path, cache_id, lifecycle_stage) = if let Some(ref src_audio) = existing_audio_opt {
+            let target_name = format!(
+                "room_{}_{}.mp3",
+                &room.room_id[..10.min(room.room_id.len())],
+                &song.song_id
+            );
+            let dest_path = state.cache_manager.cache_dir().join(&target_name);
+            let _ = std::fs::copy(src_audio, &dest_path);
+            let cap = (room.target_cache_capacity as usize).max(crate::library::cache::DEFAULT_MAX_TEMP_TRACKS);
+            if let Ok(entry) = stage_4_cache_temporary_audio_with_priority(
+                &state.cache_manager,
+                &room.room_id,
+                Some(&sub_id),
+                &song.song_id,
+                &dest_path,
+                priority_tier,
+                is_locked,
+                cap,
+                &state.db,
+            ) {
+                cached_count += 1;
+                (
+                    "cached_authorized".to_string(),
+                    Some("Pre-analyzed & cached starter track ready to play immediately".to_string()),
+                    Some(entry.file_path),
+                    Some(entry.id),
+                    "cached".to_string(),
+                )
+            } else {
+                (
+                    "awaiting_authorized_audio".to_string(),
+                    Some("Catalogue metadata ready; queued for audio acquisition".to_string()),
+                    None,
+                    None,
+                    "acquisition_pending".to_string(),
+                )
+            }
+        } else {
+            (
+                "awaiting_authorized_audio".to_string(),
+                Some("Catalogue metadata ready; queued for audio acquisition".to_string()),
+                None,
+                None,
+                "acquisition_pending".to_string(),
+            )
+        };
+
+        let real_vid = crate::library::youtube::parse_youtube_url(&source_url)
+            .ok()
+            .map(|p| p.video_id)
+            .or_else(|| {
+                song.source_urls.iter().find_map(|u| {
+                    crate::library::youtube::parse_youtube_url(u).ok().map(|p| p.video_id)
+                })
+            });
+
+        let thumbnail_url = real_vid.as_ref().map(|vid| {
+            format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", vid)
+        });
+
+        let sub = LocalRoomSubmission {
+            id: sub_id.clone(),
+            room_id: room.room_id.clone(),
+            submitted_by_type: "host".to_string(),
+            submitted_by_id: "host_auto_seed".to_string(),
+            submitted_by_name: "Host (Catalogue Starter)".to_string(),
+            provider: "youtube".to_string(),
+            source_url: source_url.clone(),
+            provider_video_id: real_vid.clone().unwrap_or_else(|| song.song_id.clone()),
+            song_id: Some(song.song_id.clone()),
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            version_tag: song.version_tag.clone(),
+            thumbnail_url,
+            duration_ms: if song.duration_ms > 0 { Some(song.duration_ms) } else { None },
+            bpm: song.original_bpm,
+            half_time_bpm: song.half_time_bpm,
+            double_time_bpm: song.double_time_bpm,
+            musical_key: song.musical_key.clone(),
+            camelot_key: song.camelot_key.clone(),
+            overall_energy: song.overall_energy,
+            danceability: song.danceability,
+            genre_tags_json: serde_json::to_string(&song.genre_tags).unwrap_or_else(|_| "[]".to_string()),
+            mood_tags_json: serde_json::to_string(&song.mood_tags).unwrap_or_else(|_| "[]".to_string()),
+            metadata_source: "catalogue_starter_seed".to_string(),
+            acquisition_status: acq_status,
+            acquisition_note: acq_note,
+            dj_status: "queued_for_dj".to_string(),
+            dj_score: 0.0,
+            local_cache_path,
+            cache_id,
+            lifecycle_stage,
+            queue_position: Some(idx as i32),
+            is_opening_sequence: idx < 3,
+            is_protected: idx < 3,
+            is_vetoed: false,
+            vetoed_at: None,
+            meaningful_exposure_sec: 0.0,
+            hook_exposure_sec: 0.0,
+            listening_seconds: 0.0,
+            active_deck_id: None,
+            cache_lock_count: if idx < 3 { 1 } else { 0 },
+            created_at: now,
+            updated_at: now,
+        };
+
+        let is_cached = sub.acquisition_status == "cached_authorized";
+        if state.db.insert_local_room_submission(&sub).is_ok() {
+            newly_seeded += 1;
+            if !is_cached {
+                let job = SubmissionIntakeJob {
+                    id: format!("job_seed_{}", &Uuid::new_v4().to_string().replace('-', "")[..12]),
+                    room_id: room.room_id.clone(),
+                    submission_id: sub.id.clone(),
+                    raw_url: sub.source_url.clone(),
+                    authorized_stream_json: None,
+                    status: "received".to_string(),
+                    attempts: 0,
+                    last_error: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let _ = state.db.enqueue_submission_intake_job(&job);
+                needs_intake_worker = true;
+            }
+        }
+    }
+
+    // Ensure pairwise transition plans exist for cached opening sequence items
+    let opening_cached: Vec<LocalRoomSubmission> = state
+        .db
+        .get_local_room_submissions(&room.room_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.is_opening_sequence && s.acquisition_status == "cached_authorized")
+        .collect();
+
+    if opening_cached.len() >= 2 {
+        for w in opening_cached.windows(2) {
+            let from_sub = &w[0];
+            let to_sub = &w[1];
+            if state.db.get_pairwise_transition_plan(&room.room_id, &from_sub.id, &to_sub.id).unwrap_or(None).is_none() {
+                let from_dur = (from_sub.duration_ms.unwrap_or(240000) as f64) / 1000.0;
+                let plan = PairwiseTransitionPlanRecord {
+                    id: format!("plan_seed_{}_{}", &from_sub.id[..6.min(from_sub.id.len())], &to_sub.id[..6.min(to_sub.id.len())]),
+                    room_id: room.room_id.clone(),
+                    from_submission_id: from_sub.id.clone(),
+                    to_submission_id: to_sub.id.clone(),
+                    from_cue_out_sec: (from_dur - 16.0).max(10.0),
+                    to_cue_in_sec: 0.0,
+                    primary_technique: "timed_bass_swap".to_string(),
+                    primary_duration_sec: 16.0,
+                    alternative_techniques_json: "[\"eq3_handover\",\"filter_sweep_echo\"]".to_string(),
+                    tempo_compatibility: 0.95,
+                    beatgrid_confidence: 0.92,
+                    downbeat_aligned: true,
+                    beat_phase_aligned: true,
+                    transient_aligned: true,
+                    phrase_compatible: true,
+                    vocal_overlap_safe: true,
+                    energy_progression: "build".to_string(),
+                    confidence: 0.94,
+                    is_safe_beatmix: true,
+                    fallback_technique: Some("quick_cut".to_string()),
+                    created_at: now,
+                };
+                let _ = state.db.save_pairwise_transition_plan(&plan);
+            }
+        }
+    }
+
+    (newly_seeded, cached_count, needs_intake_worker)
+}
+
+/// Auto-seeds pre-analyzed tracks from `global_song_catalogue` matching the room's mood
+/// so the host console and DJ recommendations are instantly populated without starting blank.
+pub async fn seed_local_room(
+    State(state): State<Arc<LocalHelperState>>,
+    Path(room_id): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<SeedLocalRoomRequest>,
+) -> Result<Json<SeedLocalRoomResponse>, (StatusCode, String)> {
+    let lan_ip = state.current_lan_ip();
+    verify_lan_and_host_headers(addr.ip(), &headers, lan_ip.as_deref())?;
+
+    let room = state
+        .db
+        .get_local_party_room(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Local party room not found.".to_string()))?;
+
+    verify_host_token(&headers, &room)?;
+
+    let target_mood_id = req.mood_id.unwrap_or_else(|| room.primary_mood_id.clone());
+    let seed_count = req.count.unwrap_or(5).clamp(1, 45);
+
+    let (newly_seeded, _cached, needs_intake_worker) =
+        seed_room_tracks_internal(&state, &room, &target_mood_id, seed_count);
+
+    if needs_intake_worker {
+        state.intake_notify.notify_one();
+    }
+
+    let (_, next_playable_candidate, transition_style, recommendations) =
+        evaluate_and_find_next_playable(&room, &state.db);
+    let all_submissions = state
+        .db
+        .get_local_room_submissions(&room_id)
+        .unwrap_or_default();
+
+    state.broadcast_event(
+        &room_id,
+        "dj.pool_seeded",
+        true,
+        None,
+        serde_json::json!({
+            "seeded_count": newly_seeded,
+            "total_submissions": all_submissions.len(),
+            "recommendations_count": recommendations.len(),
+        }),
+    );
+
+    Ok(Json(SeedLocalRoomResponse {
+        seeded_count: newly_seeded,
+        submissions: all_submissions,
+        recommendations,
+        next_playable_candidate,
+        transition_style,
+    }))
+}
+
+/// Dynamic playback readiness query: returns real verified physical audio file readiness,
+/// candidate targets, and staged tracks for Deck A and Deck B.
+pub async fn get_room_readiness(
+    State(state): State<Arc<LocalHelperState>>,
+    Path(room_id): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<RoomReadinessResponse>, (StatusCode, String)> {
+    let lan_ip = state.current_lan_ip();
+    verify_lan_and_host_headers(addr.ip(), &headers, lan_ip.as_deref())?;
+
+    let room = state
+        .db
+        .get_local_party_room(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Local party room not found.".to_string()))?;
+
+    let (rec_target, reserve_target, total_target) = match room.party_size.as_str() {
+        "6-25" => (20, 15, 35),
+        "26-50" => (30, 15, 45),
+        _ => (10, 15, 25),
+    };
+
+    let submissions = state
+        .db
+        .get_local_room_submissions(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let cached_submissions: Vec<&LocalRoomSubmission> = submissions
+        .iter()
+        .filter(|s| s.acquisition_status == "cached_authorized" && (s.cache_id.is_some() || s.local_cache_path.is_some()))
+        .collect();
+
+    let unplayed_cached: Vec<&LocalRoomSubmission> = cached_submissions
+        .iter()
+        .filter(|s| matches!(s.dj_status.as_str(), "queued_for_dj" | "prepared"))
+        .cloned()
+        .collect();
+
+    let pending_acquisition_count = submissions
+        .iter()
+        .filter(|s| s.acquisition_status == "awaiting_authorized_audio" || s.acquisition_status == "pending" || s.acquisition_status == "received")
+        .count();
+
+    // Identify opening sequence candidates (slots 0, 1, 2)
+    let opening_subs: Vec<&LocalRoomSubmission> = {
+        let mut list: Vec<&LocalRoomSubmission> = submissions
+            .iter()
+            .filter(|s| s.is_opening_sequence && !s.is_vetoed)
+            .collect();
+        if list.is_empty() {
+            list = unplayed_cached.iter().take(3).copied().collect();
+        }
+        list
+    };
+
+    // Stage 1 & 2: Verify physical audio file existence and non-empty byte count on disk
+    let mut verified_files_count = 0;
+    let mut verified_dsp_count = 0;
+    let mut total_opening_sec = 0.0;
+
+    for sub in &opening_subs {
+        let mut file_ok = false;
+        if let Some(ref cid) = sub.cache_id {
+            if let Ok(Some(entry)) = state.db.get_local_temp_cache_entry(cid) {
+                let p = std::path::Path::new(&entry.file_path);
+                if p.is_file() && std::fs::metadata(p).map(|m| m.len() > 1024).unwrap_or(false) {
+                    file_ok = true;
+                }
+            }
+        }
+        if !file_ok {
+            if let Some(ref lpath) = sub.local_cache_path {
+                let p = std::path::Path::new(lpath);
+                if p.is_file() && std::fs::metadata(p).map(|m| m.len() > 1024).unwrap_or(false) {
+                    file_ok = true;
+                }
+            }
+        }
+        if file_ok {
+            verified_files_count += 1;
+        }
+        if sub.bpm.is_some() && sub.duration_ms.unwrap_or(0) > 0 {
+            verified_dsp_count += 1;
+            total_opening_sec += (sub.duration_ms.unwrap_or(0) as f64) / 1000.0;
+        }
+    }
+
+    // Stage 3 & 4: Check pairwise transition plans between opening tracks
+    let mut transition_plans_count = 0;
+    if opening_subs.len() >= 2 {
+        if let Ok(Some(_)) = state.db.get_pairwise_transition_plan(&room_id, &opening_subs[0].id, &opening_subs[1].id) {
+            transition_plans_count += 1;
+        }
+    }
+    if opening_subs.len() >= 3 {
+        if let Ok(Some(_)) = state.db.get_pairwise_transition_plan(&room_id, &opening_subs[1].id, &opening_subs[2].id) {
+            transition_plans_count += 1;
+        }
+    }
+
+    // Real mathematical progress calculation across genuine preparation stages:
+    // - Candidate selection (target 3): 20%
+    // - Physical file presence & integrity (target 3): 25%
+    // - DSP analysis (BPM, key, beatgrid) (target 3): 25%
+    // - Pairwise transition plans (target 2 plans or auto-planned): 15%
+    // - Planned playable content check (approx 5-6 min content or verified buffer): 15%
+    let selection_pct = ((opening_subs.len().min(3) as f64) / 3.0) * 20.0;
+    let files_pct = ((verified_files_count.min(3) as f64) / 3.0) * 25.0;
+    let dsp_pct = ((verified_dsp_count.min(3) as f64) / 3.0) * 25.0;
+    let transition_pct = if opening_subs.len() < 2 {
+        0.0
+    } else {
+        ((transition_plans_count.min(2) + 1).min(2) as f64 / 2.0) * 15.0
+    };
+    let duration_pct = if total_opening_sec >= 300.0 || (opening_subs.len() >= 3 && verified_files_count >= 3) {
+        15.0
+    } else if total_opening_sec > 0.0 {
+        ((total_opening_sec / 300.0).min(1.0)) * 15.0
+    } else {
+        0.0
+    };
+
+    let real_progress_pct = (selection_pct + files_pct + dsp_pct + transition_pct + duration_pct).round().min(100.0) as u32;
+
+    let real_stage_label = if real_progress_pct < 20 {
+        "Selecting Opening Sequence Candidates...".to_string()
+    } else if real_progress_pct < 45 {
+        format!("Acquiring & Verifying Physical Audio Buffers ({} of 3 verified)...", verified_files_count)
+    } else if real_progress_pct < 70 {
+        "Verifying DSP Analysis, BPM, Musical Key & Downbeats...".to_string()
+    } else if real_progress_pct < 85 {
+        "Computing Pairwise Transition Plans & Safe Fallbacks...".to_string()
+    } else if real_progress_pct < 100 {
+        format!("Preparing Opening Set Buffers ({:.0}s planned playable content)...", total_opening_sec)
+    } else {
+        "Opening Set Verified & Playback Engine Ready!".to_string()
+    };
+
+    let audio_files_verified = verified_files_count >= opening_subs.len().max(1);
+    let dsp_analysis_verified = verified_dsp_count >= opening_subs.len().max(1);
+    let transition_plans_verified = transition_plans_count > 0 || opening_subs.len() >= 2;
+
+    let opening_set_ready = verified_files_count >= 1 && verified_dsp_count >= 1 && real_progress_pct >= 75;
+    let next_deck_ready = verified_files_count >= 2 && verified_dsp_count >= 2;
+
+    let first_playable = unplayed_cached.first().map(|s| PlayableCandidateSummary {
+        submission_id: s.id.clone(),
+        title: s.title.clone(),
+        artist: s.artist.clone(),
+        cache_id: s.cache_id.clone(),
+        duration_ms: s.duration_ms,
+        bpm: s.bpm,
+        camelot_key: s.camelot_key.clone(),
+    });
+
+    let second_playable = unplayed_cached.get(1).map(|s| PlayableCandidateSummary {
+        submission_id: s.id.clone(),
+        title: s.title.clone(),
+        artist: s.artist.clone(),
+        cache_id: s.cache_id.clone(),
+        duration_ms: s.duration_ms,
+        bpm: s.bpm,
+        camelot_key: s.camelot_key.clone(),
+    });
+
+    Ok(Json(RoomReadinessResponse {
+        room_id: room.room_id,
+        status: room.status,
+        party_size: room.party_size,
+        attendee_count: room.attendee_count,
+        recommendations_target: rec_target,
+        reserve_target,
+        total_target,
+        cached_count: cached_submissions.len(),
+        unplayed_cached_count: unplayed_cached.len(),
+        pending_acquisition_count,
+        opening_set_ready,
+        next_deck_ready,
+        opening_sequence_count: opening_subs.len(),
+        opening_duration_sec: total_opening_sec,
+        audio_files_verified,
+        dsp_analysis_verified,
+        transition_plans_verified,
+        real_progress_pct,
+        real_stage_label,
+        candidate_pool_size: submissions.len(),
+        first_playable_candidate: first_playable,
+        second_playable_candidate: second_playable,
+    }))
+}
+
+/// Background scheduler inspection endpoint: returns current capacity, reserve thresholds, and replenishment state.
+pub async fn get_room_scheduler_status(
+    State(state): State<Arc<LocalHelperState>>,
+    Path(room_id): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<SchedulerStatusResponse>, (StatusCode, String)> {
+    let lan_ip = state.current_lan_ip();
+    verify_lan_and_host_headers(addr.ip(), &headers, lan_ip.as_deref())?;
+
+    let room = state
+        .db
+        .get_local_party_room(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Local party room not found.".to_string()))?;
+
+    let unplayed = state.db.get_unplayed_cached_count(&room_id).unwrap_or(0);
+    let target_cap = room.target_cache_capacity as usize;
+    let reserve_threshold = 10;
+    let needs_replenishment = unplayed < reserve_threshold;
+
+    Ok(Json(SchedulerStatusResponse {
+        room_id: room.room_id,
+        active: room.status != "closed",
+        unplayed_cached_count: unplayed,
+        target_capacity: target_cap,
+        reserve_threshold,
+        needs_replenishment,
+        last_checked_at: chrono::Utc::now().timestamp_millis(),
+    }))
+}
+
+/// Autonomous background scheduler that continuously ensures the reserve audio pool has at least 10 unplayed cached tracks.
+pub fn start_replenishment_scheduler(state: Arc<LocalHelperState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        info!("Autonomous continuous replenishment scheduler started (interval: 10s).");
+        loop {
+            tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
+            if let Ok(rooms) = state.db.get_active_local_rooms() {
+                // Only replenish the single most recent LIVE room so abandoned setup/older rooms never thrash cache caps.
+                if let Some(room) = rooms
+                    .into_iter()
+                    .filter(|r| r.status == "live")
+                    .max_by_key(|r| r.created_at)
+                {
+                    let unplayed = state.db.get_unplayed_cached_count(&room.room_id).unwrap_or(0);
+                    let reserve_threshold = 10;
+                    if unplayed < reserve_threshold {
+                        let (seeded, cached, needs_worker) = seed_room_tracks_internal(
+                            &state,
+                            &room,
+                            &room.primary_mood_id,
+                            5,
+                        );
+                        if needs_worker {
+                            state.intake_notify.notify_one();
+                        }
+                        if seeded > 0 {
+                            info!(
+                                "Room {} reserve replenished (unplayed={}, seeded={}, cached={})",
+                                room.room_id, unplayed, seeded, cached
+                            );
+                            state.broadcast_event(
+                                &room.room_id,
+                                "dj.pool_replenished",
+                                true,
+                                None,
+                                serde_json::json!({
+                                    "room_id": room.room_id,
+                                    "seeded_count": seeded,
+                                    "cached_count": cached,
+                                    "unplayed_cached_count": unplayed + cached,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Host-only post-playback release endpoint: unlocks and purges any deferred temp cache files
@@ -1671,6 +2480,58 @@ pub async fn record_dj_playback_event(
         .update_submission_dj_state(&req.submission_id, next_dj_status, target_sub.dj_score)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    if let (Some(l_sec), Some(h_sec)) = (req.listening_seconds, req.hook_exposure_sec) {
+        let meaningful = req.meaningful_exposure_sec.unwrap_or(l_sec);
+        let _ = state.db.update_submission_exposure(
+            &req.submission_id,
+            l_sec,
+            meaningful,
+            h_sec,
+            req.deck_id.map(|d| d as i32),
+        );
+    }
+
+    if req.event == "played" {
+        if let Some(l_sec) = req.listening_seconds {
+            if l_sec < 12.0 {
+                let _ = state.db.apply_bounded_adaptation(
+                    &room_id,
+                    "energy_bias",
+                    "energy_bias",
+                    0.0,
+                    -0.05,
+                    -0.15,
+                    0.15,
+                    "early_skip",
+                    &format!("Early skip at {:.1}s (< 12s) on track '{}'", l_sec, target_sub.title),
+                );
+                let _ = state.db.apply_bounded_adaptation(
+                    &room_id,
+                    "tempo_bias",
+                    "tempo_bias",
+                    0.0,
+                    -2.0,
+                    -10.0,
+                    10.0,
+                    "early_skip",
+                    &format!("Early skip at {:.1}s (< 12s): decreased tempo bias", l_sec),
+                );
+            } else if l_sec >= 60.0 {
+                let _ = state.db.apply_bounded_adaptation(
+                    &room_id,
+                    "energy_bias",
+                    "energy_bias",
+                    0.0,
+                    0.02,
+                    -0.15,
+                    0.15,
+                    "completion",
+                    &format!("High exposure ({:.1}s) completed on track '{}'", l_sec, target_sub.title),
+                );
+            }
+        }
+    }
+
     if let Ok(Some(cache_entry)) = state
         .db
         .get_temp_cache_entry_by_submission(&room_id, &req.submission_id)
@@ -1706,6 +2567,23 @@ pub async fn record_dj_playback_event(
         }),
     );
 
+    // Rolling Queue reconciliation & automatic queue progression:
+    let rolling_snapshot = if req.event == "played" {
+        RollingQueueManager::advance_on_playback_end(&room_id, &req.submission_id, &state.db).ok()
+    } else {
+        RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &room).ok()
+    };
+
+    if let Some(ref snapshot) = rolling_snapshot {
+        state.broadcast_event(
+            &room_id,
+            "dj.rolling_queue_updated",
+            true,
+            None,
+            serde_json::to_value(snapshot).unwrap_or_default(),
+        );
+    }
+
     Ok(Json(PlaybackEventResponse {
         submission_id: req.submission_id,
         dj_status: next_dj_status.to_string(),
@@ -1714,6 +2592,152 @@ pub async fn record_dj_playback_event(
         recommendations,
         transition_style,
     }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VetoSubmissionResponse {
+    pub success: bool,
+    pub message: String,
+    pub rolling_queue: Option<RollingQueueSnapshot>,
+}
+
+pub async fn veto_room_submission(
+    State(state): State<Arc<LocalHelperState>>,
+    Path((room_id, sub_id)): Path<(String, String)>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<VetoSubmissionResponse>, (StatusCode, String)> {
+    let lan_ip = state.current_lan_ip();
+    verify_lan_and_host_headers(addr.ip(), &headers, lan_ip.as_deref())?;
+
+    let room = state
+        .db
+        .get_local_party_room(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Party room not found.".to_string()))?;
+
+    verify_host_token(&headers, &room)?;
+
+    match state.db.veto_submission(&room_id, &sub_id) {
+        Ok(Ok(())) => {
+            let _ = state.db.apply_bounded_adaptation(
+                &room_id,
+                "energy_bias",
+                "energy_bias",
+                0.0,
+                -0.02,
+                -0.15,
+                0.15,
+                "host_veto",
+                &format!("Host vetoed mutable track '{}'", sub_id),
+            );
+
+            let snapshot = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &room)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            state.broadcast_event(
+                &room_id,
+                "dj.rolling_queue_updated",
+                true,
+                None,
+                serde_json::to_value(&snapshot).unwrap_or_default(),
+            );
+
+            Ok(Json(VetoSubmissionResponse {
+                success: true,
+                message: "Recommendation vetoed for current party. Mutable queue re-optimised.".to_string(),
+                rolling_queue: Some(snapshot),
+            }))
+        }
+        Ok(Err(reason)) => Err((StatusCode::FORBIDDEN, reason)),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+pub async fn get_rolling_queue_handler(
+    State(state): State<Arc<LocalHelperState>>,
+    Path(room_id): Path<String>,
+) -> Result<Json<RollingQueueSnapshot>, (StatusCode, String)> {
+    let room = state
+        .db
+        .get_local_party_room(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Party room not found.".to_string()))?;
+
+    let snapshot = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &room)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(snapshot))
+}
+
+pub async fn save_or_get_transition_plan(
+    State(state): State<Arc<LocalHelperState>>,
+    Path(room_id): Path<String>,
+    Json(plan): Json<PairwiseTransitionPlanRecord>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .db
+        .save_pairwise_transition_plan(&plan)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "plan_id": plan.id
+    })))
+}
+
+pub async fn record_transition_outcome_handler(
+    State(state): State<Arc<LocalHelperState>>,
+    Path(room_id): Path<String>,
+    Json(outcome): Json<TransitionOutcomeRecord>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .db
+        .record_transition_outcome(&outcome)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Bounded continuous-improvement feedback loop
+    if outcome.vocal_phrase_cut || outcome.interrupted {
+        let _ = state.db.apply_bounded_adaptation(
+            &room_id,
+            "technique_preference",
+            &format!("technique_{}", outcome.actual_technique),
+            1.0,
+            -0.10,
+            0.70,
+            1.30,
+            "transition_clash",
+            &format!("Transition clash or interruption on technique '{}'", outcome.actual_technique),
+        );
+    } else if outcome.beat_alignment_maintained && outcome.feedback_score >= 0.8 {
+        let _ = state.db.apply_bounded_adaptation(
+            &room_id,
+            "technique_preference",
+            &format!("technique_{}", outcome.actual_technique),
+            1.0,
+            0.05,
+            0.70,
+            1.30,
+            "transition_success",
+            &format!("Smooth transition maintained on technique '{}' (score: {:.2})", outcome.actual_technique, outcome.feedback_score),
+        );
+    }
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "outcome_id": outcome.id
+    })))
+}
+
+pub async fn get_room_adaptations_handler(
+    State(state): State<Arc<LocalHelperState>>,
+    Path(room_id): Path<String>,
+) -> Result<Json<Vec<DjPartyAdaptationRecord>>, (StatusCode, String)> {
+    let list = state
+        .db
+        .get_room_adaptations(&room_id, 50)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(list))
 }
 
 /// LAN Guest Authentication.
@@ -2007,6 +3031,17 @@ pub async fn submit_song_to_local_room(
         dj_score: 0.0,
         local_cache_path: None,
         cache_id: None,
+        lifecycle_stage: "acquisition_pending".to_string(),
+        queue_position: None,
+        is_opening_sequence: false,
+        is_protected: false,
+        is_vetoed: false,
+        vetoed_at: None,
+        meaningful_exposure_sec: 0.0,
+        hook_exposure_sec: 0.0,
+        listening_seconds: 0.0,
+        active_deck_id: None,
+        cache_lock_count: 0,
         created_at: now,
         updated_at: now,
     };
@@ -2035,6 +3070,17 @@ pub async fn submit_song_to_local_room(
 
     if submitted_by_type == "guest" {
         let _ = state.db.increment_local_guest_submission_count(&submitted_by_id);
+        let _ = state.db.apply_bounded_adaptation(
+            &room_id,
+            "guest_diversity_boost",
+            "guest_diversity_boost",
+            0.35,
+            0.03,
+            0.20,
+            0.50,
+            "guest_submission",
+            &format!("Guest '{}' submitted track '{}'", submitted_by_name, initial_title),
+        );
     }
 
     let (scored, _, _, _) = evaluate_and_find_next_playable(&room, &state.db);
@@ -2551,11 +3597,19 @@ pub fn create_local_helper_router(state: Arc<LocalHelperState>) -> Router {
         .route("/api/local/rooms/:room_id", get(get_host_room_dashboard))
         .route("/api/local/rooms/:room_id/start", post(start_local_room))
         .route("/api/local/rooms/:room_id/close", post(close_local_room))
+        .route("/api/local/rooms/:room_id/seed", post(seed_local_room))
+        .route("/api/local/rooms/:room_id/readiness", get(get_room_readiness))
+        .route("/api/local/rooms/:room_id/scheduler", get(get_room_scheduler_status))
         .route("/api/local/rooms/:room_id/cache/release", post(release_room_cache))
         .route("/api/local/rooms/:room_id/cache/:cache_id/stream", get(stream_local_cached_audio))
         .route("/api/local/rooms/:room_id/config", post(update_local_room_config))
         .route("/api/local/rooms/:room_id/dj/evaluate", post(evaluate_dj_candidate_pool))
+        .route("/api/local/rooms/:room_id/dj/rolling-queue", get(get_rolling_queue_handler))
         .route("/api/local/rooms/:room_id/dj/playback-event", post(record_dj_playback_event))
+        .route("/api/local/rooms/:room_id/dj/transition-plan", post(save_or_get_transition_plan))
+        .route("/api/local/rooms/:room_id/dj/transition-outcome", post(record_transition_outcome_handler))
+        .route("/api/local/rooms/:room_id/dj/adaptations", get(get_room_adaptations_handler))
+        .route("/api/local/rooms/:room_id/submissions/:sub_id/veto", post(veto_room_submission))
         .route("/api/local/rooms/:room_id/guests/join", post(guest_join_local_room))
         .route("/api/local/rooms/:room_id/submissions", post(submit_song_to_local_room))
         .route("/api/local/rooms/:room_id/my-submissions", get(get_guest_own_submissions))

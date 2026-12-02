@@ -340,6 +340,10 @@ export interface LocalPartyRoom {
   started_at?: number | null;
   closed_at?: number | null;
   updated_at: number;
+  party_size?: '1-5' | '6-25' | '26-50' | string;
+  attendee_count?: number;
+  target_cache_capacity?: number;
+  music_style?: string | null;
 }
 
 export interface LocalRoomSubmission {
@@ -370,8 +374,116 @@ export interface LocalRoomSubmission {
   dj_status: 'queued_for_dj' | 'prepared' | 'playing' | 'played' | 'skipped_unplayable' | string;
   dj_score: number;
   cache_id?: string | null;
+  lifecycle_stage?: 'recommended' | 'acquisition_pending' | 'downloading' | 'downloaded' | 'verified' | 'cached' | 'decoding' | 'playback_prepared' | 'playing' | 'played' | 'failed' | string;
+  queue_position?: number | null;
+  is_opening_sequence?: boolean;
+  is_protected?: boolean;
+  is_vetoed?: boolean;
+  vetoed_at?: number | null;
+  meaningful_exposure_sec?: number;
+  hook_exposure_sec?: number;
+  listening_seconds?: number;
+  active_deck_id?: number | null;
+  cache_lock_count?: number;
   created_at: number;
   updated_at: number;
+}
+
+export interface RollingQueueSnapshot {
+  playing?: LocalRoomSubmission | null;
+  upcoming_1?: LocalRoomSubmission | null;
+  upcoming_2?: LocalRoomSubmission | null;
+  mutable_queue: LocalRoomSubmission[];
+  total_playable_remaining_sec: number;
+}
+
+export interface PairwiseTransitionPlanRecord {
+  id: string;
+  room_id: string;
+  from_submission_id: string;
+  to_submission_id: string;
+  from_cue_out_sec: number;
+  to_cue_in_sec: number;
+  primary_technique: string;
+  primary_duration_sec: number;
+  alternative_techniques_json: string;
+  tempo_compatibility: number;
+  beatgrid_confidence: number;
+  downbeat_aligned: boolean;
+  beat_phase_aligned: boolean;
+  transient_aligned: boolean;
+  phrase_compatible: boolean;
+  vocal_overlap_safe: boolean;
+  energy_progression: string;
+  confidence: number;
+  is_safe_beatmix: boolean;
+  fallback_technique?: string | null;
+  created_at: number;
+}
+
+export interface TransitionOutcomeRecord {
+  id: string;
+  room_id: string;
+  from_submission_id: string;
+  to_submission_id: string;
+  planned_technique: string;
+  actual_technique: string;
+  planned_duration_sec: number;
+  actual_duration_sec: number;
+  beat_alignment_maintained: boolean;
+  vocal_phrase_cut: boolean;
+  interrupted: boolean;
+  interruption_reason?: string | null;
+  host_skipped: boolean;
+  error_detail?: string | null;
+  confidence: number;
+  feedback_score: number;
+  created_at: number;
+}
+
+export interface PlayableCandidateSummary {
+  submission_id: string;
+  title: string;
+  artist: string;
+  cache_id?: string | null;
+  duration_ms?: number | null;
+  bpm?: number | null;
+  camelot_key?: string | null;
+}
+
+export interface RoomReadinessResponse {
+  room_id: string;
+  status: string;
+  party_size: string;
+  attendee_count: number;
+  recommendations_target: number;
+  reserve_target: number;
+  total_target: number;
+  cached_count: number;
+  unplayed_cached_count: number;
+  pending_acquisition_count: number;
+  opening_set_ready: boolean;
+  next_deck_ready: boolean;
+  opening_sequence_count?: number;
+  opening_duration_sec?: number;
+  audio_files_verified?: boolean;
+  dsp_analysis_verified?: boolean;
+  transition_plans_verified?: boolean;
+  real_progress_pct?: number;
+  real_stage_label?: string;
+  candidate_pool_size: number;
+  first_playable_candidate?: PlayableCandidateSummary | null;
+  second_playable_candidate?: PlayableCandidateSummary | null;
+}
+
+export interface SchedulerStatusResponse {
+  room_id: string;
+  active: boolean;
+  unplayed_cached_count: number;
+  target_capacity: number;
+  reserve_threshold: number;
+  needs_replenishment: boolean;
+  last_checked_at: number;
 }
 
 export interface PlayableCandidatePointer {
@@ -443,6 +555,14 @@ export interface HostRoomDashboardResponse {
   transition_style: string;
   cache_stats: LocalTempCacheStats;
   sync_overview: SyncStatusOverview;
+}
+
+export interface SeedLocalRoomResponse {
+  seeded_count: number;
+  submissions: LocalRoomSubmission[];
+  recommendations: DjRecommendation[];
+  next_playable_candidate: PlayableCandidatePointer | null;
+  transition_style: string;
 }
 
 export interface UnifiedSongSubmissionResponse {

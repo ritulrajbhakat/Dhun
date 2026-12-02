@@ -8,6 +8,19 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    watch: {
+      ignored: [
+        '**/src-tauri/**',
+        '**/target/**',
+        '**/resolver-service/**',
+        '**/dhun_temp_cache/**',
+        '**/dhun_helper_data/**',
+        '**/dist/**',
+        '**/*.db*',
+        '**/*.mp3',
+        '**/*.log',
+      ],
+    },
   },
   envPrefix: ['VITE_', 'TAURI_'],
   build: {

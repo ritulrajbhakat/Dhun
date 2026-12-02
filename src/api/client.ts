@@ -5,6 +5,9 @@ import {
   LocalHelperHealth,
   LocalPartyRoom,
   PlayableCandidatePointer,
+  RoomReadinessResponse,
+  SchedulerStatusResponse,
+  SeedLocalRoomResponse,
   UnifiedSongSubmissionResponse,
 } from '../types';
 
@@ -163,6 +166,10 @@ export class LocalHelperClient {
     dj_level: number;
     primary_mood_id: string;
     secondary_mood_id?: string;
+    party_size?: string;
+    attendee_count?: number;
+    music_style?: string;
+    auto_seed?: boolean;
   }): Promise<CreateLocalRoomResponse> {
     const data = await this.request<CreateLocalRoomResponse>('/api/local/rooms', {
       method: 'POST',
@@ -171,6 +178,22 @@ export class LocalHelperClient {
     this.setHostToken(data.host_token);
     this.setSavedRoomSession(data.room.room_id, data.guest_url, data.qr_svg);
     return data;
+  }
+
+  public async getRoomReadiness(roomId: string): Promise<RoomReadinessResponse> {
+    return this.request<RoomReadinessResponse>(
+      `/api/local/rooms/${roomId}/readiness`,
+      { method: 'GET' },
+      true
+    );
+  }
+
+  public async getSchedulerStatus(roomId: string): Promise<SchedulerStatusResponse> {
+    return this.request<SchedulerStatusResponse>(
+      `/api/local/rooms/${roomId}/scheduler`,
+      { method: 'GET' },
+      true
+    );
   }
 
   public async getRoomDashboard(roomId: string): Promise<HostRoomDashboardResponse> {
@@ -255,6 +278,9 @@ export class LocalHelperClient {
       event: 'prepared' | 'playing' | 'played' | 'decode_failed';
       deck_id?: number;
       error_detail?: string;
+      listening_seconds?: number;
+      hook_exposure_sec?: number;
+      meaningful_exposure_sec?: number;
     }
   ): Promise<{
     submission_id: string;
@@ -270,6 +296,43 @@ export class LocalHelperClient {
         method: 'POST',
         body: JSON.stringify(payload),
       },
+      true
+    );
+  }
+
+  public async vetoRecommendation(
+    roomId: string,
+    submissionId: string
+  ): Promise<{ success: boolean; message: string; rolling_queue?: any }> {
+    return this.request(
+      `/api/local/rooms/${roomId}/submissions/${submissionId}/veto`,
+      { method: 'POST' },
+      true
+    );
+  }
+
+  public async getRollingQueue(roomId: string): Promise<any> {
+    return this.request(`/api/local/rooms/${roomId}/dj/rolling-queue`, { method: 'GET' }, true);
+  }
+
+  public async savePairwiseTransitionPlan(
+    roomId: string,
+    plan: any
+  ): Promise<{ success: boolean; plan_id: string }> {
+    return this.request(
+      `/api/local/rooms/${roomId}/dj/transition-plan`,
+      { method: 'POST', body: JSON.stringify(plan) },
+      true
+    );
+  }
+
+  public async recordTransitionOutcome(
+    roomId: string,
+    outcome: any
+  ): Promise<{ success: boolean; outcome_id: string }> {
+    return this.request(
+      `/api/local/rooms/${roomId}/dj/transition-outcome`,
+      { method: 'POST', body: JSON.stringify(outcome) },
       true
     );
   }
@@ -318,6 +381,21 @@ export class LocalHelperClient {
     return this.request(
       `/api/local/rooms/${roomId}/dj/evaluate`,
       { method: 'POST' },
+      true
+    );
+  }
+
+  public async seedRoomPool(
+    roomId: string,
+    moodId?: string,
+    count: number = 5
+  ): Promise<SeedLocalRoomResponse> {
+    return this.request<SeedLocalRoomResponse>(
+      `/api/local/rooms/${roomId}/seed`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ mood_id: moodId, count }),
+      },
       true
     );
   }

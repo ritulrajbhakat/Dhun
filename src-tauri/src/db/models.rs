@@ -567,6 +567,26 @@ pub struct LocalPartyRoom {
     pub started_at: Option<i64>,
     pub closed_at: Option<i64>,
     pub updated_at: i64,
+    #[serde(default = "default_party_size")]
+    pub party_size: String, // "1-5" | "6-25" | "26-50"
+    #[serde(default = "default_attendee_count")]
+    pub attendee_count: i32,
+    #[serde(default = "default_target_cache_capacity")]
+    pub target_cache_capacity: i32,
+    #[serde(default)]
+    pub music_style: Option<String>,
+}
+
+fn default_party_size() -> String {
+    "1-5".to_string()
+}
+
+fn default_attendee_count() -> i32 {
+    1
+}
+
+fn default_target_cache_capacity() -> i32 {
+    25
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,8 +637,147 @@ pub struct LocalRoomSubmission {
     /// Opaque local temporary cache identifier (never exposes raw host filesystem paths)
     #[serde(default)]
     pub cache_id: Option<String>,
+    #[serde(default = "default_lifecycle_stage")]
+    pub lifecycle_stage: String, // 'recommended' | 'acquisition_pending' | 'downloading' | 'downloaded' | 'verified' | 'cached' | 'decoding' | 'playback_prepared' | 'playing' | 'played' | 'failed'
+    #[serde(default)]
+    pub queue_position: Option<i32>,
+    #[serde(default)]
+    pub is_opening_sequence: bool,
+    #[serde(default)]
+    pub is_protected: bool,
+    #[serde(default)]
+    pub is_vetoed: bool,
+    #[serde(default)]
+    pub vetoed_at: Option<i64>,
+    #[serde(default)]
+    pub meaningful_exposure_sec: f64,
+    #[serde(default)]
+    pub hook_exposure_sec: f64,
+    #[serde(default)]
+    pub listening_seconds: f64,
+    #[serde(default)]
+    pub active_deck_id: Option<i32>,
+    #[serde(default)]
+    pub cache_lock_count: i32,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Default for LocalRoomSubmission {
+    fn default() -> Self {
+        let now = chrono::Utc::now().timestamp_millis();
+        Self {
+            id: String::new(),
+            room_id: String::new(),
+            submitted_by_type: "host".to_string(),
+            submitted_by_id: "host".to_string(),
+            submitted_by_name: "Host".to_string(),
+            provider: "youtube".to_string(),
+            source_url: String::new(),
+            provider_video_id: String::new(),
+            song_id: None,
+            title: String::new(),
+            artist: String::new(),
+            version_tag: "original".to_string(),
+            thumbnail_url: None,
+            duration_ms: None,
+            bpm: None,
+            half_time_bpm: None,
+            double_time_bpm: None,
+            musical_key: None,
+            camelot_key: None,
+            overall_energy: None,
+            danceability: None,
+            genre_tags_json: "[]".to_string(),
+            mood_tags_json: "[]".to_string(),
+            metadata_source: "manual".to_string(),
+            acquisition_status: "pending".to_string(),
+            acquisition_note: None,
+            dj_status: "queued_for_dj".to_string(),
+            dj_score: 0.0,
+            local_cache_path: None,
+            cache_id: None,
+            lifecycle_stage: "recommended".to_string(),
+            queue_position: None,
+            is_opening_sequence: false,
+            is_protected: false,
+            is_vetoed: false,
+            vetoed_at: None,
+            meaningful_exposure_sec: 0.0,
+            hook_exposure_sec: 0.0,
+            listening_seconds: 0.0,
+            active_deck_id: None,
+            cache_lock_count: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairwiseTransitionPlanRecord {
+    pub id: String,
+    pub room_id: String,
+    pub from_submission_id: String,
+    pub to_submission_id: String,
+    pub from_cue_out_sec: f64,
+    pub to_cue_in_sec: f64,
+    pub primary_technique: String,
+    pub primary_duration_sec: f64,
+    pub alternative_techniques_json: String,
+    pub tempo_compatibility: f64,
+    pub beatgrid_confidence: f64,
+    pub downbeat_aligned: bool,
+    pub beat_phase_aligned: bool,
+    pub transient_aligned: bool,
+    pub phrase_compatible: bool,
+    pub vocal_overlap_safe: bool,
+    pub energy_progression: String,
+    pub confidence: f64,
+    pub is_safe_beatmix: bool,
+    pub fallback_technique: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitionOutcomeRecord {
+    pub id: String,
+    pub room_id: String,
+    pub from_submission_id: String,
+    pub to_submission_id: String,
+    pub planned_technique: String,
+    pub actual_technique: String,
+    pub planned_duration_sec: f64,
+    pub actual_duration_sec: f64,
+    pub beat_alignment_maintained: bool,
+    pub vocal_phrase_cut: bool,
+    pub interrupted: bool,
+    pub interruption_reason: Option<String>,
+    pub host_skipped: bool,
+    pub error_detail: Option<String>,
+    pub confidence: f64,
+    pub feedback_score: f64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DjPartyAdaptationRecord {
+    pub id: String,
+    pub room_id: String,
+    pub adaptation_type: String, // 'energy_bias', 'tempo_bias', 'technique_preference', 'guest_diversity_boost', 'genre_affinity'
+    pub parameter_name: String,
+    pub previous_value: f64,
+    pub new_value: f64,
+    pub delta: f64,
+    pub bounded_min: f64,
+    pub bounded_max: f64,
+    pub trigger_event: String, // 'early_skip', 'completion', 'transition_clash', 'transition_success', 'host_veto', 'guest_submission'
+    pub evidence_detail: String,
+    pub created_at: i64,
+}
+
+fn default_lifecycle_stage() -> String {
+    "recommended".to_string()
 }
 
 /// Strictly privacy-isolated view returned to an authenticated guest for their OWN submissions only.

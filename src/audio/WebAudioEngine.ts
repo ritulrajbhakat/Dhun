@@ -86,6 +86,9 @@ interface WebAudioDeckChain {
   transitionTriggered: boolean;
   isLayering: boolean;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
+  listeningSeconds: number;
+  hookExposureSec: number;
+  lastTickCtxTime: number;
 }
 
 export interface WebAudioDeckStatus {
@@ -113,9 +116,11 @@ export interface AutoDjEngineCallbacks {
     toSubmissionId: string,
     execution: DjTechniqueExecutionRecord
   ) => void;
+  onTransitionPlanned?: (plan: TransitionDecisionPlan) => void;
   onTechniqueExecuted?: (execution: DjTechniqueExecutionRecord) => void;
-  onTrackEnded?: (deckId: number, submissionId: string) => void;
+  onTrackEnded?: (deckId: number, submissionId: string, listeningSeconds?: number, hookExposureSec?: number) => void;
   onSnapshot?: (snapshots: WebAudioDeckStatus[]) => void;
+  onAudioStateChange?: (state: 'uninitialized' | 'suspended' | 'running' | 'closed') => void;
 }
 
 export const TECHNIQUE_LABELS: Record<string, string> = {
@@ -511,6 +516,13 @@ export class FourDeckWebAudioEngine {
       this.ctx = new AudioCtx();
     }
 
+    if (this.ctx && 'onstatechange' in this.ctx) {
+      (this.ctx as AudioContext).onstatechange = () => {
+        this.callbacks.onAudioStateChange?.(this.getAudioContextState());
+        this.emitSnapshots();
+      };
+    }
+
     // Master bus -> Brickwall Limiter -> Analyser -> System Speakers
     this.masterGain = this.ctx.createGain();
     this.masterGain.gain.setValueAtTime(0.85, this.ctx.currentTime);
@@ -620,6 +632,9 @@ export class FourDeckWebAudioEngine {
         transitionTriggered: false,
         isLayering: false,
         cleanupTimer: null,
+        listeningSeconds: 0,
+        hookExposureSec: 0,
+        lastTickCtxTime: 0,
       };
     });
   }
@@ -671,6 +686,7 @@ export class FourDeckWebAudioEngine {
       artist: deck.meta.artist,
       durationSec: deck.buffer.duration,
       currentPosSec,
+      cueInSec: deck.cueInSec,
       bpm: deck.meta.bpm ?? null,
       camelotKey: deck.meta.camelotKey ?? null,
       overallEnergy: deck.meta.overallEnergy ?? null,
@@ -711,6 +727,7 @@ export class FourDeckWebAudioEngine {
       // Align incoming deck cue-in to the planner's chosen musical entry point!
       toDeck.cueInSec = plan.incoming_mix_in_sec;
       toDeck.offsetSec = plan.incoming_mix_in_sec;
+      this.callbacks.onTransitionPlanned?.(plan);
     }
     return plan;
   }
@@ -747,11 +764,52 @@ export class FourDeckWebAudioEngine {
     this.activeTransitionStyle = normalizeTechniqueName(style);
   }
 
-  public async ensureRunning(): Promise<void> {
-    this.init();
-    if (this.ctx && 'resume' in this.ctx && this.ctx.state === 'suspended') {
-      await (this.ctx as AudioContext).resume();
+  public getAudioContextState(): 'uninitialized' | 'suspended' | 'running' | 'closed' {
+    if (!this.ctx) return 'uninitialized';
+    if ('state' in this.ctx) {
+      const s = (this.ctx as AudioContext).state as string;
+      if (s === 'running' || s === 'closed' || s === 'suspended') return s;
+      return 'suspended';
     }
+    return 'running';
+  }
+
+  public isAudioSuspended(): boolean {
+    return this.getAudioContextState() === 'suspended';
+  }
+
+  public async resumeFromGesture(): Promise<boolean> {
+    this.init();
+    this.callbacks.onAudioStateChange?.(this.getAudioContextState());
+    if (!this.ctx) return false;
+    if ('resume' in this.ctx && this.ctx.state === 'suspended') {
+      try {
+        await (this.ctx as AudioContext).resume();
+      } catch {
+        return false;
+      }
+    }
+    this.callbacks.onAudioStateChange?.(this.getAudioContextState());
+    this.emitSnapshots();
+    return this.getAudioContextState() === 'running';
+  }
+
+  public async ensureRunning(waitTimeoutMs: number = 150): Promise<boolean> {
+    this.init();
+    this.callbacks.onAudioStateChange?.(this.getAudioContextState());
+    if (!this.ctx) return false;
+    if ('resume' in this.ctx && this.ctx.state === 'suspended') {
+      try {
+        await Promise.race([
+          (this.ctx as AudioContext).resume(),
+          new Promise<void>((resolve) => setTimeout(resolve, waitTimeoutMs)),
+        ]);
+      } catch {
+        // Non-blocking fallback: caller can still decodeAudioData ahead of a user gesture
+      }
+      this.callbacks.onAudioStateChange?.(this.getAudioContextState());
+    }
+    return this.getAudioContextState() === 'running';
   }
 
   public getDeckCount(): number {
@@ -759,7 +817,7 @@ export class FourDeckWebAudioEngine {
   }
 
   public hasActiveAudio(): boolean {
-    return this.decks.some((d) => d.isPlaying && d.sourceNode !== null);
+    return !this.isAudioSuspended() && this.decks.some((d) => d.isPlaying && d.sourceNode !== null);
   }
 
   public findIdleDeck(maxActiveDecks: number = 4): number | null {
@@ -916,6 +974,9 @@ export class FourDeckWebAudioEngine {
       )
     );
     deck.offsetSec = effectiveOffset;
+    deck.listeningSeconds = 0;
+    deck.hookExposureSec = 0;
+    deck.lastTickCtxTime = now;
 
     const src = this.ctx.createBufferSource();
     src.buffer = deck.buffer;
@@ -940,7 +1001,7 @@ export class FourDeckWebAudioEngine {
         deck.cueOutSec = 0;
         this.emitSnapshots();
         if (!wasLayer) {
-          this.callbacks.onTrackEnded?.(deckId, finishedSubmissionId);
+          this.callbacks.onTrackEnded?.(deckId, finishedSubmissionId, deck.listeningSeconds, deck.hookExposureSec);
         }
         this.maybeStopClockMonitor();
       }
@@ -993,7 +1054,7 @@ export class FourDeckWebAudioEngine {
     this.maybeStopClockMonitor();
     this.emitSnapshots();
     if (!suppressCallback && !wasLayer && prevSubId) {
-      this.callbacks.onTrackEnded?.(deckId, prevSubId);
+      this.callbacks.onTrackEnded?.(deckId, prevSubId, deck.listeningSeconds, deck.hookExposureSec);
     }
   }
 
@@ -1561,7 +1622,7 @@ export class FourDeckWebAudioEngine {
         deck.meta = null;
         deck.offsetSec = 0;
         this.emitSnapshots();
-        this.callbacks.onTrackEnded?.(deck.deckId, finishedSubmissionId);
+        this.callbacks.onTrackEnded?.(deck.deckId, finishedSubmissionId, deck.listeningSeconds, deck.hookExposureSec);
         this.maybeStopClockMonitor();
       }
     };
@@ -1618,6 +1679,19 @@ export class FourDeckWebAudioEngine {
         if (!deck.isPlaying || !deck.buffer || !deck.meta || deck.isLayering) continue;
         anyPlaying = true;
         const pos = Math.max(0, now - deck.startedAtCtxTime);
+        const dt = deck.lastTickCtxTime > 0 ? Math.max(0, Math.min(1.0, now - deck.lastTickCtxTime)) : 0.25;
+        deck.lastTickCtxTime = now;
+        deck.listeningSeconds = (deck.listeningSeconds || 0) + dt;
+
+        // Track hook exposure separately
+        const timingProf = deck.meta.timingProfile;
+        const hooks = timingProf?.hook_candidates || [];
+        const isInsideHook = hooks.some((h) => pos >= ((h.audio_start_ms || h.entry_cue_ms || 0) / 1000) && pos <= ((h.audio_end_ms || h.exit_cue_ms || 0) / 1000))
+          || (deck.meta.sections || []).some((s: any) => ['chorus', 'hook', 'drop', 'peak'].includes(s.section_type) && pos >= (s.start_ms / 1000) && pos <= (s.end_ms / 1000));
+        if (isInsideHook) {
+          deck.hookExposureSec = (deck.hookExposureSec || 0) + dt;
+        }
+
         const targetExit = deck.cueOutSec > deck.cueInSec + 6 ? deck.cueOutSec : deck.buffer.duration;
         const remaining = Math.max(0, targetExit - pos);
 
@@ -1667,7 +1741,7 @@ export class FourDeckWebAudioEngine {
               } else if (tick === 'execute') {
                 this.executePlannedTransition(activePlan);
               }
-            } else if (remaining <= 10.0 && remaining >= 1.0) {
+            } else if (remaining <= 10.0 && remaining >= 1.0 && (pos >= 10.0 || deck.buffer.duration <= 12.0)) {
               // Automatic mix-out controller:
               // Outgoing track is nearing end (<= 10s remaining) and no transition executed yet.
               // Execute an intentional musical handover rather than playing indefinitely into silence!

@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "DHUN — Local-first Standalone DJ Party Application"
 authors = ["DHUN Engineering Team"]
 edition = "2021"
+default-run = "dhun-backend"
 
 [lib]
 name = "dhun_lib"

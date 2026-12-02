@@ -1,9 +1,11 @@
 import React, { useEffect } from 'react';
 import { useDhunStore } from './store/useDhunStore';
+import { PartySetupScreen } from './components/setup/PartySetupScreen';
+import { CinematicPreparationScreen } from './components/setup/CinematicPreparationScreen';
 import { StageDisplayScreen } from './components/stage/StageDisplayScreen';
 
 export const App: React.FC = () => {
-  const { refreshAll } = useDhunStore();
+  const { currentScreen, refreshAll } = useDhunStore();
 
   useEffect(() => {
     refreshAll();
@@ -11,7 +13,9 @@ export const App: React.FC = () => {
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-black select-none font-sans">
-      <StageDisplayScreen />
+      {currentScreen === 'setup' && <PartySetupScreen />}
+      {currentScreen === 'prep' && <CinematicPreparationScreen />}
+      {currentScreen === 'live' && <StageDisplayScreen />}
     </div>
   );
 };

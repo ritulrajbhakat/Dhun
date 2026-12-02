@@ -287,6 +287,30 @@ pub fn stage_4_cache_temporary_audio(
     )
 }
 
+pub fn stage_4_cache_temporary_audio_with_priority(
+    cache_mgr: &RollingCacheManager,
+    room_id: &str,
+    submission_id: Option<&str>,
+    song_id: &str,
+    file_path: &Path,
+    priority_tier: i32,
+    is_locked: bool,
+    max_tracks: usize,
+    db: &Database,
+) -> Result<LocalTempCacheEntry> {
+    cache_mgr.register_temp_track(
+        room_id,
+        submission_id,
+        song_id,
+        file_path,
+        priority_tier,
+        is_locked,
+        None,
+        max_tracks,
+        db,
+    )
+}
+
 /// Stage 5: Local Audio Analysis (Symphonia decode + deterministic BPM, half/double-time, Camelot key, beat grid, phrases, energy).
 pub fn stage_5_local_audio_analysis(file_path: &Path, song_id: &str) -> Result<LocalAnalysisResult> {
     let full = analyze_track_file(song_id, file_path)?;

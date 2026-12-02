@@ -1,7 +1,7 @@
 pub mod migrations;
 pub mod models;
 
-use rusqlite::{Connection, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -1064,12 +1064,14 @@ impl Database {
         conn.execute(
             "INSERT INTO local_party_rooms (
                 room_id, room_code, party_name, status, dj_level, primary_mood_id, secondary_mood_id,
-                host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at,
+                party_size, attendee_count, target_cache_capacity, music_style
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 room.room_id, room.room_code, room.party_name, room.status, room.dj_level,
                 room.primary_mood_id, room.secondary_mood_id, room.host_token_hash,
-                room.room_access_token_hash, room.created_at, room.started_at, room.closed_at, room.updated_at
+                room.room_access_token_hash, room.created_at, room.started_at, room.closed_at, room.updated_at,
+                room.party_size, room.attendee_count, room.target_cache_capacity, room.music_style
             ],
         )?;
         Ok(())
@@ -1090,6 +1092,10 @@ impl Database {
             started_at: row.get(10)?,
             closed_at: row.get(11)?,
             updated_at: row.get(12)?,
+            party_size: row.get(13).unwrap_or_else(|_| "1-5".to_string()),
+            attendee_count: row.get(14).unwrap_or(1),
+            target_cache_capacity: row.get(15).unwrap_or(25),
+            music_style: row.get(16).ok(),
         })
     }
 
@@ -1097,7 +1103,8 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT room_id, room_code, party_name, status, dj_level, primary_mood_id, secondary_mood_id,
-                    host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at
+                    host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at,
+                    party_size, attendee_count, target_cache_capacity, music_style
              FROM local_party_rooms WHERE room_id = ?1"
         )?;
         let mut rows = stmt.query_map(params![room_id], Self::map_local_party_room)?;
@@ -1112,7 +1119,8 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT room_id, room_code, party_name, status, dj_level, primary_mood_id, secondary_mood_id,
-                    host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at
+                    host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at,
+                    party_size, attendee_count, target_cache_capacity, music_style
              FROM local_party_rooms WHERE UPPER(room_code) = UPPER(?1)"
         )?;
         let mut rows = stmt.query_map(params![room_code], Self::map_local_party_room)?;
@@ -1121,6 +1129,22 @@ impl Database {
         } else {
             Ok(None)
         }
+    }
+
+    pub fn get_active_local_rooms(&self) -> Result<Vec<LocalPartyRoom>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT room_id, room_code, party_name, status, dj_level, primary_mood_id, secondary_mood_id,
+                    host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at,
+                    party_size, attendee_count, target_cache_capacity, music_style
+             FROM local_party_rooms WHERE status != 'closed'"
+        )?;
+        let rows = stmt.query_map([], Self::map_local_party_room)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn update_local_room_status(&self, room_id: &str, status: &str, ts: i64) -> Result<()> {
@@ -1223,10 +1247,14 @@ impl Database {
                 thumbnail_url, duration_ms, bpm, half_time_bpm, double_time_bpm,
                 musical_key, camelot_key, overall_energy, danceability,
                 genre_tags_json, mood_tags_json, metadata_source, acquisition_status,
-                acquisition_note, dj_status, dj_score, local_cache_path, created_at, updated_at
+                acquisition_note, dj_status, dj_score, local_cache_path, created_at, updated_at,
+                lifecycle_stage, queue_position, is_opening_sequence, is_protected, is_vetoed,
+                vetoed_at, meaningful_exposure_sec, hook_exposure_sec, listening_seconds,
+                active_deck_id, cache_lock_count
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31
+                ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31,
+                ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42
             )",
             params![
                 sub.id, sub.room_id, sub.submitted_by_type, sub.submitted_by_id, sub.submitted_by_name,
@@ -1235,13 +1263,21 @@ impl Database {
                 sub.double_time_bpm, sub.musical_key, sub.camelot_key, sub.overall_energy,
                 sub.danceability, sub.genre_tags_json, sub.mood_tags_json, sub.metadata_source,
                 sub.acquisition_status, sub.acquisition_note, sub.dj_status, sub.dj_score,
-                sub.local_cache_path, sub.created_at, sub.updated_at
+                sub.local_cache_path, sub.created_at, sub.updated_at,
+                sub.lifecycle_stage, sub.queue_position, if sub.is_opening_sequence { 1 } else { 0 },
+                if sub.is_protected { 1 } else { 0 }, if sub.is_vetoed { 1 } else { 0 },
+                sub.vetoed_at, sub.meaningful_exposure_sec, sub.hook_exposure_sec,
+                sub.listening_seconds, sub.active_deck_id, sub.cache_lock_count
             ],
         )?;
         Ok(())
     }
 
     fn map_local_room_submission(row: &rusqlite::Row) -> Result<LocalRoomSubmission> {
+        let is_open_seq: i32 = row.get(34).unwrap_or(0);
+        let is_prot: i32 = row.get(35).unwrap_or(0);
+        let is_veto: i32 = row.get(36).unwrap_or(0);
+
         Ok(LocalRoomSubmission {
             id: row.get(0)?,
             room_id: row.get(1)?,
@@ -1274,7 +1310,18 @@ impl Database {
             local_cache_path: row.get(28)?,
             created_at: row.get(29)?,
             updated_at: row.get(30)?,
-            cache_id: row.get(31)?,
+            cache_id: row.get(31).ok(),
+            lifecycle_stage: row.get(32).unwrap_or_else(|_| "recommended".to_string()),
+            queue_position: row.get(33).ok(),
+            is_opening_sequence: is_open_seq != 0,
+            is_protected: is_prot != 0,
+            is_vetoed: is_veto != 0,
+            vetoed_at: row.get(37).ok(),
+            meaningful_exposure_sec: row.get(38).unwrap_or(0.0),
+            hook_exposure_sec: row.get(39).unwrap_or(0.0),
+            listening_seconds: row.get(40).unwrap_or(0.0),
+            active_deck_id: row.get(41).ok(),
+            cache_lock_count: row.get(42).unwrap_or(0),
         })
     }
 
@@ -1287,11 +1334,13 @@ impl Database {
                     s.musical_key, s.camelot_key, s.overall_energy, s.danceability,
                     s.genre_tags_json, s.mood_tags_json, s.metadata_source, s.acquisition_status,
                     s.acquisition_note, s.dj_status, s.dj_score, s.local_cache_path, s.created_at, s.updated_at,
-                    c.id
+                    c.id, s.lifecycle_stage, s.queue_position, s.is_opening_sequence, s.is_protected,
+                    s.is_vetoed, s.vetoed_at, s.meaningful_exposure_sec, s.hook_exposure_sec,
+                    s.listening_seconds, s.active_deck_id, s.cache_lock_count
              FROM local_room_submissions s
              LEFT JOIN local_temp_cache c ON c.submission_id = s.id AND c.room_id = s.room_id
              WHERE s.room_id = ?1
-             ORDER BY s.dj_score DESC, s.created_at ASC"
+             ORDER BY CASE WHEN s.queue_position IS NOT NULL THEN s.queue_position ELSE 99999 END ASC, s.dj_score DESC, s.created_at ASC"
         )?;
         let rows = stmt.query_map(params![room_id], Self::map_local_room_submission)?;
         let mut out = Vec::new();
@@ -1343,6 +1392,507 @@ impl Database {
             params![dj_status, dj_score, now, sub_id],
         )?;
         Ok(())
+    }
+
+    pub fn update_submission_lifecycle_stage(&self, sub_id: &str, stage: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE local_room_submissions SET lifecycle_stage = ?1, updated_at = ?2 WHERE id = ?3",
+            params![stage, now, sub_id],
+        )?;
+        Ok(())
+    }
+
+    /// Updates queue positions and protection flags for a batch of submissions in a room.
+    /// In accordance with the Rolling Queue rule:
+    /// - Index 0: Playing (Protected)
+    /// - Index 1: Upcoming 1 (Protected)
+    /// - Index 2: Upcoming 2 (Protected)
+    /// - Index >= 3: Mutable/Re-optimisable pool
+    pub fn update_submission_queue_positions(
+        &self,
+        room_id: &str,
+        updates: &[(String, Option<i32>, bool, bool)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = chrono::Utc::now().timestamp_millis();
+        for (sub_id, pos, is_prot, is_open) in updates {
+            let prot_int = if *is_prot { 1 } else { 0 };
+            let open_int = if *is_open { 1 } else { 0 };
+            tx.execute(
+                "UPDATE local_room_submissions
+                 SET queue_position = ?1, is_protected = ?2, is_opening_sequence = ?3, updated_at = ?4
+                 WHERE id = ?5 AND room_id = ?6",
+                params![pos, prot_int, open_int, now, sub_id, room_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Host vetoes an editable recommendation.
+    /// Rules enforced:
+    /// 1. Protected tracks (current playing + next 2 upcoming) CANNOT be removed or vetoed by host.
+    /// 2. Accepted guest requests are immutable in the queue and CANNOT be removed or vetoed by host.
+    /// Returns Ok(Ok(())) if successfully vetoed, Ok(Err(reason)) if forbidden.
+    pub fn veto_submission(&self, room_id: &str, sub_id: &str) -> Result<std::result::Result<(), String>> {
+        let conn = self.conn.lock().unwrap();
+        let row_opt: Option<(String, i32, Option<i32>)> = conn
+            .query_row(
+                "SELECT submitted_by_type, is_protected, queue_position
+                 FROM local_room_submissions
+                 WHERE id = ?1 AND room_id = ?2",
+                params![sub_id, room_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        let (sub_type, is_protected_val, queue_pos) = match row_opt {
+            Some(v) => v,
+            None => return Ok(Err("Submission not found in this party room.".to_string())),
+        };
+
+        if sub_type == "guest" {
+            return Ok(Err("Accepted guest requests are immutable and cannot be vetoed or removed.".to_string()));
+        }
+
+        if is_protected_val == 1 || matches!(queue_pos, Some(p) if p < 3) {
+            return Ok(Err("Cannot veto or remove tracks within the protected 3-song playback window.".to_string()));
+        }
+
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE local_room_submissions
+             SET is_vetoed = 1, vetoed_at = ?1, queue_position = NULL, dj_status = 'skipped_unplayable', updated_at = ?1
+             WHERE id = ?2 AND room_id = ?3",
+            params![now, sub_id, room_id],
+        )?;
+
+        Ok(Ok(()))
+    }
+
+    /// Records listening metrics and meaningful hook exposure duration for a submission.
+    pub fn update_submission_exposure(
+        &self,
+        sub_id: &str,
+        listening_sec: f64,
+        meaningful_sec: f64,
+        hook_sec: f64,
+        active_deck_id: Option<i32>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE local_room_submissions
+             SET listening_seconds = ?1, meaningful_exposure_sec = ?2, hook_exposure_sec = ?3,
+                 active_deck_id = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![listening_sec, meaningful_sec, hook_sec, active_deck_id, now, sub_id],
+        )?;
+        Ok(())
+    }
+
+    /// Inserts or replaces a precalculated pairwise transition plan.
+    pub fn save_pairwise_transition_plan(&self, plan: &PairwiseTransitionPlanRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO pairwise_transition_plans (
+                id, room_id, from_submission_id, to_submission_id, from_cue_out_sec, to_cue_in_sec,
+                primary_technique, primary_duration_sec, alternative_techniques_json,
+                tempo_compatibility, beatgrid_confidence, downbeat_aligned, beat_phase_aligned,
+                transient_aligned, phrase_compatible, vocal_overlap_safe, energy_progression,
+                confidence, is_safe_beatmix, fallback_technique, created_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+            )",
+            params![
+                plan.id, plan.room_id, plan.from_submission_id, plan.to_submission_id,
+                plan.from_cue_out_sec, plan.to_cue_in_sec, plan.primary_technique,
+                plan.primary_duration_sec, plan.alternative_techniques_json, plan.tempo_compatibility,
+                plan.beatgrid_confidence, if plan.downbeat_aligned { 1 } else { 0 },
+                if plan.beat_phase_aligned { 1 } else { 0 }, if plan.transient_aligned { 1 } else { 0 },
+                if plan.phrase_compatible { 1 } else { 0 }, if plan.vocal_overlap_safe { 1 } else { 0 },
+                plan.energy_progression, plan.confidence, if plan.is_safe_beatmix { 1 } else { 0 },
+                plan.fallback_technique, plan.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_pairwise_transition_plan(
+        &self,
+        room_id: &str,
+        from_id: &str,
+        to_id: &str,
+    ) -> Result<Option<PairwiseTransitionPlanRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, room_id, from_submission_id, to_submission_id, from_cue_out_sec, to_cue_in_sec,
+                    primary_technique, primary_duration_sec, alternative_techniques_json,
+                    tempo_compatibility, beatgrid_confidence, downbeat_aligned, beat_phase_aligned,
+                    transient_aligned, phrase_compatible, vocal_overlap_safe, energy_progression,
+                    confidence, is_safe_beatmix, fallback_technique, created_at
+             FROM pairwise_transition_plans
+             WHERE room_id = ?1 AND from_submission_id = ?2 AND to_submission_id = ?3
+             ORDER BY created_at DESC LIMIT 1"
+        )?;
+
+        let mut rows = stmt.query_map(params![room_id, from_id, to_id], |row| {
+            let db_aligned: i32 = row.get(11)?;
+            let bp_aligned: i32 = row.get(12)?;
+            let tr_aligned: i32 = row.get(13)?;
+            let ph_comp: i32 = row.get(14)?;
+            let vo_safe: i32 = row.get(15)?;
+            let safe_bm: i32 = row.get(18)?;
+
+            Ok(PairwiseTransitionPlanRecord {
+                id: row.get(0)?,
+                room_id: row.get(1)?,
+                from_submission_id: row.get(2)?,
+                to_submission_id: row.get(3)?,
+                from_cue_out_sec: row.get(4)?,
+                to_cue_in_sec: row.get(5)?,
+                primary_technique: row.get(6)?,
+                primary_duration_sec: row.get(7)?,
+                alternative_techniques_json: row.get(8)?,
+                tempo_compatibility: row.get(9)?,
+                beatgrid_confidence: row.get(10)?,
+                downbeat_aligned: db_aligned == 1,
+                beat_phase_aligned: bp_aligned == 1,
+                transient_aligned: tr_aligned == 1,
+                phrase_compatible: ph_comp == 1,
+                vocal_overlap_safe: vo_safe == 1,
+                energy_progression: row.get(16)?,
+                confidence: row.get(17)?,
+                is_safe_beatmix: safe_bm == 1,
+                fallback_technique: row.get(19)?,
+                created_at: row.get(20)?,
+            })
+        })?;
+
+        if let Some(r) = rows.next() {
+            Ok(Some(r?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Records transition execution outcome feedback to adapt future DJ transitions.
+    pub fn record_transition_outcome(&self, outcome: &TransitionOutcomeRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO transition_outcomes (
+                id, room_id, from_submission_id, to_submission_id, planned_technique,
+                actual_technique, planned_duration_sec, actual_duration_sec,
+                beat_alignment_maintained, vocal_phrase_cut, interrupted, interruption_reason,
+                host_skipped, error_detail, confidence, feedback_score, created_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+            )",
+            params![
+                outcome.id, outcome.room_id, outcome.from_submission_id, outcome.to_submission_id,
+                outcome.planned_technique, outcome.actual_technique, outcome.planned_duration_sec,
+                outcome.actual_duration_sec, if outcome.beat_alignment_maintained { 1 } else { 0 },
+                if outcome.vocal_phrase_cut { 1 } else { 0 }, if outcome.interrupted { 1 } else { 0 },
+                outcome.interruption_reason, if outcome.host_skipped { 1 } else { 0 },
+                outcome.error_detail, outcome.confidence, outcome.feedback_score, outcome.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_recent_transition_outcomes(
+        &self,
+        room_id: &str,
+        limit: usize,
+    ) -> Result<Vec<TransitionOutcomeRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, room_id, from_submission_id, to_submission_id, planned_technique,
+                    actual_technique, planned_duration_sec, actual_duration_sec,
+                    beat_alignment_maintained, vocal_phrase_cut, interrupted, interruption_reason,
+                    host_skipped, error_detail, confidence, feedback_score, created_at
+             FROM transition_outcomes
+             WHERE room_id = ?1
+             ORDER BY created_at DESC LIMIT ?2"
+        )?;
+
+        let rows = stmt.query_map(params![room_id, limit as i64], |row| {
+            let bm_val: i32 = row.get(8)?;
+            let vpc_val: i32 = row.get(9)?;
+            let int_val: i32 = row.get(10)?;
+            let hs_val: i32 = row.get(12)?;
+
+            Ok(TransitionOutcomeRecord {
+                id: row.get(0)?,
+                room_id: row.get(1)?,
+                from_submission_id: row.get(2)?,
+                to_submission_id: row.get(3)?,
+                planned_technique: row.get(4)?,
+                actual_technique: row.get(5)?,
+                planned_duration_sec: row.get(6)?,
+                actual_duration_sec: row.get(7)?,
+                beat_alignment_maintained: bm_val == 1,
+                vocal_phrase_cut: vpc_val == 1,
+                interrupted: int_val == 1,
+                interruption_reason: row.get(11)?,
+                host_skipped: hs_val == 1,
+                error_detail: row.get(13)?,
+                confidence: row.get(14)?,
+                feedback_score: row.get(15)?,
+                created_at: row.get(16)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Reference-safe temporary audio cache cleanup:
+    /// When a track finishes playback and has no remaining deck or protected-queue references,
+    /// safely removes the temporary audio file and cache record.
+    pub fn safe_delete_temp_cache_if_unreferenced(&self, room_id: &str, cache_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        // 1. Check if the cache entry exists
+        let cache_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT submission_id, file_path FROM local_temp_cache WHERE id = ?1 AND room_id = ?2",
+                params![cache_id, room_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let (sub_id, local_path) = match cache_row {
+            Some(p) => p,
+            None => return Ok(false),
+        };
+
+        // 2. Check reference safety: is the submission active in deck or in protected queue (0..=2)?
+        let active_refs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM local_room_submissions
+             WHERE room_id = ?1 AND id = ?2
+               AND (
+                    dj_status IN ('playing', 'prepared')
+                    OR (queue_position IS NOT NULL AND queue_position < 3)
+                    OR cache_lock_count > 0
+                    OR active_deck_id IS NOT NULL
+               )",
+            params![room_id, sub_id],
+            |r| r.get(0),
+        ).unwrap_or(0);
+
+        if active_refs > 0 {
+            // Still referenced or locked; keep cache file safe
+            return Ok(false);
+        }
+
+        // 3. Delete file safely if on disk
+        let path = std::path::Path::new(&local_path);
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+
+        // 4. Remove temporary cache record
+        conn.execute(
+            "DELETE FROM local_temp_cache WHERE id = ?1 AND room_id = ?2",
+            params![cache_id, room_id],
+        )?;
+
+        // 5. Update submission record to clear cache path
+        conn.execute(
+            "UPDATE local_room_submissions SET local_cache_path = NULL WHERE id = ?1 AND room_id = ?2",
+            params![sub_id, room_id],
+        )?;
+
+        Ok(true)
+    }
+
+    pub fn get_unplayed_cached_count(&self, room_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM local_room_submissions
+             WHERE room_id = ?1 AND acquisition_status = 'cached_authorized' AND dj_status != 'played' AND is_vetoed = 0",
+            params![room_id],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    pub fn get_seed_catalogue_tracks_for_mood(&self, mood_id: &str, limit: usize) -> Result<Vec<GlobalSongMetadata>> {
+        let conn = self.conn.lock().unwrap();
+        let effective_limit = limit.max(600);
+        let tag = match mood_id {
+            "house_party" | "party_high_energy" | "international_party" => "party",
+            "desi_club" | "festival_mode" => "club",
+            "cocktail_night" => "cocktail",
+            "punjabi_tashan" => "baraat",
+            other => other,
+        };
+        let pattern1 = format!("%\"{}\"%", mood_id);
+        let pattern2 = format!("%\"{}\"%", tag);
+        let mut stmt = conn.prepare(
+            "SELECT song_id, canonical_fingerprint, title, artist, version_tag, duration_ms,
+                    original_bpm, half_time_bpm, double_time_bpm, bpm_confidence,
+                    musical_key, camelot_key, key_confidence, beat_grid_json, phrase_markers_json,
+                    overall_energy, danceability, genre_tags_json, mood_tags_json,
+                    analysis_version, analysis_confidence, processing_status, created_at, updated_at
+             FROM global_song_catalogue
+             WHERE mood_tags_json LIKE ?1 OR mood_tags_json LIKE ?2 OR mood_tags_json = '[]'
+             ORDER BY analysis_confidence DESC, duration_ms DESC LIMIT ?3"
+        )?;
+        let rows = stmt.query_map(params![pattern1, pattern2, effective_limit as i64], |row| {
+            let genres_str: String = row.get(17)?;
+            let moods_str: String = row.get(18)?;
+            Ok(GlobalSongMetadata {
+                song_id: row.get(0)?,
+                canonical_fingerprint: row.get(1)?,
+                title: row.get(2)?,
+                artist: row.get(3)?,
+                version_tag: row.get(4)?,
+                duration_ms: row.get(5)?,
+                original_bpm: row.get(6)?,
+                half_time_bpm: row.get(7)?,
+                double_time_bpm: row.get(8)?,
+                bpm_confidence: row.get(9)?,
+                musical_key: row.get(10)?,
+                camelot_key: row.get(11)?,
+                key_confidence: row.get(12)?,
+                beat_grid_json: row.get(13)?,
+                phrase_markers_json: row.get(14)?,
+                overall_energy: row.get(15)?,
+                danceability: row.get(16)?,
+                genre_tags: serde_json::from_str(&genres_str).unwrap_or_default(),
+                mood_tags: serde_json::from_str(&moods_str).unwrap_or_default(),
+                analysis_version: row.get(19)?,
+                analysis_confidence: row.get(20)?,
+                processing_status: row.get(21)?,
+                source_urls: Vec::new(),
+                created_at: row.get(22)?,
+                updated_at: row.get(23)?,
+            })
+        })?;
+        let mut songs = Vec::new();
+        for r in rows {
+            songs.push(r?);
+        }
+        drop(stmt);
+
+        let mut url_stmt = conn.prepare(
+            "SELECT source_url FROM global_song_source_urls WHERE song_id = ?1"
+        )?;
+        for song in &mut songs {
+            let urls: Vec<String> = url_stmt
+                .query_map(params![&song.song_id], |row| row.get(0))?
+                .filter_map(|x| x.ok())
+                .collect();
+            song.source_urls = urls;
+        }
+        Ok(songs)
+    }
+
+    /// Records an auditable continuous improvement adaptation for the active room session.
+    pub fn record_party_adaptation(&self, record: &DjPartyAdaptationRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO dj_party_adaptations (
+                id, room_id, adaptation_type, parameter_name, previous_value, new_value,
+                delta, bounded_min, bounded_max, trigger_event, evidence_detail, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                record.id, record.room_id, record.adaptation_type, record.parameter_name,
+                record.previous_value, record.new_value, record.delta, record.bounded_min,
+                record.bounded_max, record.trigger_event, record.evidence_detail, record.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Gets the most recent adaptation value for a parameter in a room.
+    pub fn get_room_adaptation_value(&self, room_id: &str, parameter_name: &str) -> Result<Option<f64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT new_value FROM dj_party_adaptations WHERE room_id = ?1 AND parameter_name = ?2 ORDER BY created_at DESC LIMIT 1"
+        )?;
+        let mut rows = stmt.query_map(params![room_id, parameter_name], |row| row.get(0))?;
+        if let Some(r) = rows.next() {
+            Ok(Some(r?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Applies a strictly bounded continuous improvement adaptation, preserving audit trail and boundaries.
+    pub fn apply_bounded_adaptation(
+        &self,
+        room_id: &str,
+        adaptation_type: &str,
+        parameter_name: &str,
+        default_val: f64,
+        delta: f64,
+        bounded_min: f64,
+        bounded_max: f64,
+        trigger_event: &str,
+        evidence_detail: &str,
+    ) -> Result<f64> {
+        let current_val = self.get_room_adaptation_value(room_id, parameter_name)?.unwrap_or(default_val);
+        let new_val = (current_val + delta).clamp(bounded_min, bounded_max);
+        let actual_delta = new_val - current_val;
+
+        let record = DjPartyAdaptationRecord {
+            id: format!("adp_{}_{}", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().to_string().replace('-', "").chars().take(8).collect::<String>()),
+            room_id: room_id.to_string(),
+            adaptation_type: adaptation_type.to_string(),
+            parameter_name: parameter_name.to_string(),
+            previous_value: current_val,
+            new_value: new_val,
+            delta: actual_delta,
+            bounded_min,
+            bounded_max,
+            trigger_event: trigger_event.to_string(),
+            evidence_detail: evidence_detail.to_string(),
+            created_at: chrono::Utc::now().timestamp_millis(),
+        };
+
+        self.record_party_adaptation(&record)?;
+        Ok(new_val)
+    }
+
+    /// Retrieves recent continuous improvement adaptations for a room.
+    pub fn get_room_adaptations(&self, room_id: &str, limit: usize) -> Result<Vec<DjPartyAdaptationRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, room_id, adaptation_type, parameter_name, previous_value, new_value,
+                    delta, bounded_min, bounded_max, trigger_event, evidence_detail, created_at
+             FROM dj_party_adaptations
+             WHERE room_id = ?1
+             ORDER BY created_at DESC LIMIT ?2"
+        )?;
+        let rows = stmt.query_map(params![room_id, limit as i64], |row| {
+            Ok(DjPartyAdaptationRecord {
+                id: row.get(0)?,
+                room_id: row.get(1)?,
+                adaptation_type: row.get(2)?,
+                parameter_name: row.get(3)?,
+                previous_value: row.get(4)?,
+                new_value: row.get(5)?,
+                delta: row.get(6)?,
+                bounded_min: row.get(7)?,
+                bounded_max: row.get(8)?,
+                trigger_event: row.get(9)?,
+                evidence_detail: row.get(10)?,
+                created_at: row.get(11)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
     }
 
     /// Updates a submission's pipeline stage (`received` -> `metadata_processing` -> `awaiting_authorized_audio` -> `analysing` -> `cached_authorized` / `restricted_by_provider` / `failed`).
@@ -1630,6 +2180,7 @@ impl Database {
                         j.status, j.attempts, j.last_error, j.created_at, j.updated_at
                  FROM submission_intake_jobs j
                  JOIN local_party_rooms r ON r.room_id = j.room_id
+                 LEFT JOIN local_room_submissions s ON s.id = j.submission_id
                  WHERE j.status = 'received'
                    AND j.attempts < 3
                    AND r.status != 'closed'
@@ -1639,7 +2190,11 @@ impl Database {
                         OR (j.attempts = 1 AND j.updated_at <= ?1)
                         OR (j.attempts >= 2 AND j.updated_at <= ?2)
                    )
-                 ORDER BY j.created_at ASC
+                 ORDER BY r.created_at DESC,
+                          COALESCE(s.is_opening_sequence, 0) DESC,
+                          COALESCE(s.is_protected, 0) DESC,
+                          COALESCE(s.queue_position, 99999) ASC,
+                          j.created_at ASC
                  LIMIT 1",
             )?;
             let retry1_cutoff = now - 1_500;
@@ -1841,27 +2396,84 @@ impl Database {
 
         let excess = total_count - max_tracks;
         let mut to_evict = Vec::new();
+        let mut evicted_submission_ids: Vec<String> = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT id, file_path FROM local_temp_cache
+                "SELECT id, file_path, submission_id FROM local_temp_cache
                  WHERE is_locked = 0
                  ORDER BY priority_tier ASC, last_accessed_at ASC
                  LIMIT ?1"
             )?;
             let rows = stmt.query_map(params![excess as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?;
             for r in rows {
-                to_evict.push(r?);
+                let (id, fp, sub_id) = r?;
+                to_evict.push((id, fp));
+                if let Some(sid) = sub_id {
+                    evicted_submission_ids.push(sid);
+                }
             }
         }
 
         for (id, _) in &to_evict {
             tx.execute("DELETE FROM local_temp_cache WHERE id = ?1", params![id])?;
         }
+        for sid in &evicted_submission_ids {
+            tx.execute(
+                "UPDATE local_room_submissions
+                 SET local_cache_path = NULL,
+                     acquisition_status = CASE
+                         WHEN acquisition_status = 'cached_authorized' THEN 'awaiting_authorized_audio'
+                         ELSE acquisition_status
+                     END,
+                     dj_status = CASE
+                         WHEN dj_status = 'prepared' THEN 'queued_for_dj'
+                         ELSE dj_status
+                     END
+                 WHERE id = ?1
+                   AND dj_status NOT IN ('playing', 'played', 'skipped_unplayable')
+                   AND NOT EXISTS (SELECT 1 FROM local_temp_cache c2 WHERE c2.submission_id = ?1)",
+                params![sid],
+            )?;
+        }
 
         tx.commit()?;
         Ok(to_evict)
+    }
+
+    /// Unlocks stale temp cache entries and cancels old pending intake jobs from closed or
+    /// abandoned rooms older than `max_age_ms`, preventing dead sessions from starving the active party.
+    pub fn cleanup_stale_room_locks_and_jobs(&self, keep_room_id: &str, max_age_ms: i64) -> Result<(usize, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let cutoff = now - max_age_ms;
+
+        let unlocked = conn.execute(
+            "UPDATE local_temp_cache
+             SET is_locked = 0, priority_tier = 0
+             WHERE room_id != ?1
+               AND (
+                    room_id IN (SELECT room_id FROM local_party_rooms WHERE status = 'closed' OR updated_at < ?2)
+                    OR created_at < ?2
+               )",
+            params![keep_room_id, cutoff],
+        )?;
+
+        let cancelled_jobs = conn.execute(
+            "UPDATE submission_intake_jobs
+             SET status = 'cancelled_stale', updated_at = ?1
+             WHERE room_id != ?2
+               AND status IN ('received', 'metadata_processing', 'awaiting_authorized_audio')
+               AND room_id IN (SELECT room_id FROM local_party_rooms WHERE status = 'closed' OR updated_at < ?3)",
+            params![now, keep_room_id, cutoff],
+        )?;
+
+        Ok((unlocked, cancelled_jobs))
     }
 
     pub fn delete_local_temp_cache_for_room(&self, room_id: &str) -> Result<Vec<(String, String)>> {

@@ -65,6 +65,19 @@ async fn main() {
     let _ = sync.recover_in_flight_items(&db);
     sync.clone().start_background_worker(db.clone(), 30);
 
+    // Automatically supervise and start or adopt the DHUN Local Helper process
+    let helper_supervisor = match crate::library::helper_process::HelperSupervisor::start_default(&root_dir).await {
+        Ok(sup) => {
+            info!("DHUN Local Helper automatically initialized: {}", sup.endpoint_url());
+            Some(sup)
+        }
+        Err(e) => {
+            tracing::warn!("DHUN Local Helper automatic startup notice: {}. Continuing with on-demand/external helper.", e);
+            None
+        }
+    };
+    let helper_supervisor_arc = Arc::new(Mutex::new(helper_supervisor));
+
     let context = AppContext {
         db: db.clone(),
         audio,
@@ -73,10 +86,22 @@ async fn main() {
         cache,
         downloader,
         sync,
+        helper_supervisor: helper_supervisor_arc.clone(),
     };
 
     tauri::Builder::default()
         .manage(context)
+        .on_window_event({
+            let supervisor_clone = helper_supervisor_arc.clone();
+            move |_window, event| {
+                if let tauri::WindowEvent::Destroyed = event {
+                    let mut guard = supervisor_clone.lock().unwrap();
+                    if let Some(sup) = guard.take() {
+                        sup.shutdown();
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::start_party,
             commands::get_party_status,
@@ -109,6 +134,9 @@ async fn main() {
             commands::sync_metadata_correction,
             commands::trigger_sync,
             commands::get_sync_status,
+            commands::get_helper_process_status,
+            commands::ensure_helper_running,
+            commands::restart_helper,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running DHUN application");

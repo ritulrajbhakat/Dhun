@@ -26,6 +26,7 @@ pub struct AppContext {
     pub cache: Arc<RollingCacheManager>,
     pub downloader: Arc<AudioDownloader>,
     pub sync: Arc<MetadataSyncManager>,
+    pub helper_supervisor: Arc<Mutex<Option<crate::library::helper_process::HelperSupervisor>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -447,4 +448,98 @@ pub async fn trigger_sync(state: State<'_, AppContext>) -> Result<usize, String>
 #[tauri::command]
 pub fn get_sync_status(state: State<'_, AppContext>) -> Result<SyncStatusOverview, String> {
     state.sync.get_sync_overview(&state.db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_helper_process_status(state: State<'_, AppContext>) -> Result<serde_json::Value, String> {
+    let port = crate::library::helper_process::DEFAULT_LOCAL_HELPER_PORT;
+    let host = crate::library::helper_process::DEFAULT_LOCAL_HELPER_HOST;
+    match crate::library::helper_process::probe_existing_helper(host, port).await {
+        Ok(Some(id)) => Ok(serde_json::json!({
+            "status": "healthy",
+            "service": id.service,
+            "version": id.version,
+            "instance_id": id.instance_id,
+            "pid": id.pid,
+            "port": id.port,
+            "audio_resolver_configured": id.audio_resolver_configured,
+        })),
+        Ok(None) => Ok(serde_json::json!({
+            "status": "stopped",
+            "port": port
+        })),
+        Err(e) => Ok(serde_json::json!({
+            "status": "error",
+            "port": port,
+            "message": e.to_string()
+        })),
+    }
+}
+
+#[tauri::command]
+pub async fn ensure_helper_running(state: State<'_, AppContext>) -> Result<serde_json::Value, String> {
+    let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let root_dir = if current_dir.ends_with("src-tauri") {
+        current_dir.parent().unwrap_or(&current_dir).to_path_buf()
+    } else {
+        current_dir
+    };
+
+    let already_active = {
+        let guard = state.helper_supervisor.lock().unwrap();
+        guard.is_some()
+    };
+
+    if !already_active {
+        match crate::library::helper_process::HelperSupervisor::start_default(&root_dir).await {
+            Ok(sup) => {
+                let endpoint = sup.endpoint_url();
+                let mut guard = state.helper_supervisor.lock().unwrap();
+                *guard = Some(sup);
+                Ok(serde_json::json!({
+                    "success": true,
+                    "endpoint": endpoint,
+                    "message": "Local helper started/adopted automatically."
+                }))
+            }
+            Err(e) => Err(format!("Failed to auto-start local helper: {}", e)),
+        }
+    } else {
+        Ok(serde_json::json!({
+            "success": true,
+            "message": "Local helper supervisor already active."
+        }))
+    }
+}
+
+#[tauri::command]
+pub async fn restart_helper(state: State<'_, AppContext>) -> Result<serde_json::Value, String> {
+    let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let root_dir = if current_dir.ends_with("src-tauri") {
+        current_dir.parent().unwrap_or(&current_dir).to_path_buf()
+    } else {
+        current_dir
+    };
+
+    let old_sup = {
+        let mut guard = state.helper_supervisor.lock().unwrap();
+        guard.take()
+    };
+    if let Some(old) = old_sup {
+        old.shutdown();
+    }
+
+    match crate::library::helper_process::HelperSupervisor::start_default(&root_dir).await {
+        Ok(sup) => {
+            let endpoint = sup.endpoint_url();
+            let mut guard = state.helper_supervisor.lock().unwrap();
+            *guard = Some(sup);
+            Ok(serde_json::json!({
+                "success": true,
+                "endpoint": endpoint,
+                "message": "Local helper restarted successfully."
+            }))
+        }
+        Err(e) => Err(format!("Failed to restart local helper: {}", e)),
+    }
 }

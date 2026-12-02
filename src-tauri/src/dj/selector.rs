@@ -1198,8 +1198,7 @@ pub fn select_next_submission_without_interrupting(
             if is_repeat {
                 sc = (sc - 40.0).max(0.0);
             }
-            let is_playable = s.acquisition_status == "cached_authorized"
-                && (s.cache_id.is_some() || s.local_cache_path.is_some());
+            let is_playable = s.acquisition_status == "cached_authorized" && s.cache_id.is_some();
             (s.id.clone(), sc, is_playable, is_repeat)
         })
         .collect();
@@ -1502,8 +1501,7 @@ pub fn build_dj_recommendations(
                 missing.push("Beat grid & phrase alignment unverified".to_string());
             }
 
-            let is_playable = s.acquisition_status == "cached_authorized"
-                && (s.cache_id.is_some() || s.local_cache_path.is_some());
+            let is_playable = s.acquisition_status == "cached_authorized" && s.cache_id.is_some();
             if is_playable {
                 known.push("Cached audio ready".to_string());
                 confidence += 0.10;

@@ -9,8 +9,9 @@ use crate::db::Database;
 use crate::db::models::{CacheStats, LocalTempCacheEntry, LocalTempCacheStats};
 
 pub const DEFAULT_MAX_CACHE_BYTES: i64 = 5 * 1024 * 1024 * 1024; // 5 GB
-/// Target maximum number of temporary local party audio tracks retained simultaneously (10-15 tracks).
+/// Target maximum number of temporary local party audio tracks retained simultaneously (default 15, dynamic 25-50 based on party size).
 pub const DEFAULT_MAX_TEMP_TRACKS: usize = 15;
+pub const MAX_SUPPORTED_TEMP_TRACKS: usize = 50;
 /// Fallback expiry TTL for temporary party audio files (60 minutes — within 30 min to 2 hr policy)
 /// in case the host crashes before explicit closure or audio was locked during close.
 pub const DEFAULT_TEMP_CACHE_TTL_MS: i64 = 60 * 60 * 1000;
@@ -193,10 +194,10 @@ impl RollingCacheManager {
         Ok(())
     }
 
-    /// Enforces the 10-15 track cap, prioritizing currently playing and upcoming tracks
+    /// Enforces the dynamic track cap (25, 35, 45 up to 50 tracks), prioritizing currently playing and upcoming tracks
     /// and removing oldest unlocked tracks strictly within cache_dir.
     pub fn enforce_track_cap(&self, max_tracks: usize, db: &Database) -> Result<usize> {
-        let cap = max_tracks.clamp(1, DEFAULT_MAX_TEMP_TRACKS);
+        let cap = max_tracks.clamp(1, MAX_SUPPORTED_TEMP_TRACKS);
         let evicted = db.prune_local_temp_cache_over_cap(cap)?;
         let count = evicted.len();
         for (_id, path_str) in evicted {

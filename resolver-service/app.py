@@ -28,12 +28,17 @@ async def start_parent_watchdog():
             import ctypes
             SYNCHRONIZE = 0x00100000
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, parent_pid)
-            if not handle:
-                return False
-            res = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
-            ctypes.windll.kernel32.CloseHandle(handle)
-            return res == 0x00000102
+            try:
+                handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, parent_pid)
+                if not handle:
+                    # Do not terminate prematurely if handle cannot be opened (e.g. permission/security descriptors)
+                    return True
+                res = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
+                ctypes.windll.kernel32.CloseHandle(handle)
+                # 0x00000102 is WAIT_TIMEOUT, meaning process is still executing
+                return res == 0x00000102
+            except Exception:
+                return True
         else:
             try:
                 os.kill(parent_pid, 0)
@@ -67,11 +72,28 @@ class ResolveRequest(BaseModel):
 @app.post("/resolve")
 async def resolve_audio(req: ResolveRequest):
     try:
-        # Random 15–20 second non-blocking delay before hitting yt-dlp
-        delay = random.uniform(15, 20)
-        await asyncio.sleep(delay)
+        # Fast-path: Check if already cached by video_id without any delay or yt-dlp calls
+        video_id = req.provider_video_id.strip()
+        if not video_id:
+            if "v=" in req.source_url:
+                video_id = req.source_url.split("v=")[1].split("&")[0].split("?")[0]
+            elif "youtu.be/" in req.source_url:
+                video_id = req.source_url.split("youtu.be/")[1].split("?")[0]
 
-        # Extract video info first to get the clean video ID
+        if video_id:
+            expected_mp3_path = os.path.join(CACHE_DIR, f"{video_id}.mp3")
+            if os.path.exists(expected_mp3_path) and os.path.getsize(expected_mp3_path) > 1000:
+                local_audio_url = f"http://127.0.0.1:8000/cache/{video_id}.mp3"
+                return {
+                    "direct_https_audio_url": local_audio_url,
+                    "license_or_authorization_note": "Cached locally via yt-dlp + ffmpeg",
+                    "expected_sha256": None,
+                    "status": "success",
+                    "title": req.title or video_id,
+                    "duration": None
+                }
+
+        # Extract video info to get clean ID and title
         with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}) as ydl:
             info = ydl.extract_info(req.source_url, download=False)
             if not info:
@@ -84,12 +106,12 @@ async def resolve_audio(req: ResolveRequest):
             else:
                 video_info = info
 
-            video_id = video_info.get('id', 'audio_track')
+            video_id = video_info.get('id', video_id or 'audio_track')
             expected_mp3_path = os.path.join(CACHE_DIR, f"{video_id}.mp3")
             local_audio_url = f"http://127.0.0.1:8000/cache/{video_id}.mp3"
 
             # If already downloaded and cached, return immediately
-            if os.path.exists(expected_mp3_path):
+            if os.path.exists(expected_mp3_path) and os.path.getsize(expected_mp3_path) > 1000:
                 return {
                     "direct_https_audio_url": local_audio_url,
                     "license_or_authorization_note": "Cached locally via yt-dlp + ffmpeg",
@@ -131,3 +153,12 @@ async def resolve_audio(req: ResolveRequest):
 @app.get("/api/local/health")
 async def health_check():
     return {"status": "healthy", "version": "2.1.0"}
+
+if __name__ == "__main__":
+    import uvicorn
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    args, _ = parser.parse_known_args()
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")

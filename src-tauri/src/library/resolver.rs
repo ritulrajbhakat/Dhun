@@ -401,7 +401,7 @@ pub async fn acquire_via_authorized_resolver(
     };
 
     let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(300))
         .redirect(Policy::none())
         .resolve(host, pinned_addr)
         .build()
