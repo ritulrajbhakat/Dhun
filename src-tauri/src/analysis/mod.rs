@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::analysis::audience_heatmap::AudienceHeatmapAdapter;
-use crate::analysis::beat_grid::BeatGridGenerator;
+use crate::analysis::beat_grid::{BeatGridGenerator, BeatGridValidator};
 use crate::analysis::bpm_detector::BpmDetector;
 use crate::analysis::key_detector::KeyDetector;
 use crate::analysis::phrase_detector::PhraseDetector;
@@ -53,26 +53,30 @@ pub fn analyze_track_file<P: AsRef<Path>>(track_id: &str, file_path: P) -> Resul
         decoded.duration_ms,
     );
 
-    // Compute separate, distinct beatgrid confidence measuring rhythmic alignment & drift
-    let beatgrid_confidence = {
-        let drift_penalty = (tempo_drift_bpm / 12.0).clamp(0.0, 0.35);
-        ((bpm_confidence * 0.80 + downbeat_confidence * 0.20 - drift_penalty) * 100.0).round() / 100.0
-    }.clamp(0.25, 0.98);
-
-    let beat_grid = BeatGridGenerator::generate_variable_grid(
+    // 1. Predicted Beatgrid (arithmetic prediction from tempo map + downbeat offset)
+    let predicted_grid = BeatGridGenerator::generate_variable_grid(
         &tempo_map,
         downbeat_offset_ms,
         meter.beats_per_bar,
         decoded.duration_ms,
-        beatgrid_confidence,
+        0.35,
     );
 
-    let beat_timestamps_ms: Vec<i64> = beat_grid.iter().map(|b| b.time_offset_ms).collect();
-    let downbeat_timestamps_ms: Vec<i64> = beat_grid
-        .iter()
-        .filter(|b| b.is_downbeat)
-        .map(|b| b.time_offset_ms)
-        .collect();
+    // 2. Multi-Evidence Audio Validation -> produces validated_beatgrid & strict verification tier
+    let bg_validation = BeatGridValidator::validate_beatgrid(
+        &decoded.samples,
+        decoded.sample_rate,
+        decoded.duration_ms,
+        &predicted_grid,
+        &tempo_map,
+        &meter,
+        downbeat_confidence,
+        tempo_drift_bpm,
+    );
+    let beatgrid_confidence = bg_validation.beatgrid_confidence;
+    let beat_grid = bg_validation.validated_beat_grid;
+    let beat_timestamps_ms = bg_validation.beat_timestamps_ms;
+    let downbeat_timestamps_ms = bg_validation.downbeat_timestamps_ms;
 
     let mut timing_profile = TrackTimingProfile {
         average_bpm: bpm,
@@ -113,6 +117,17 @@ pub fn analyze_track_file<P: AsRef<Path>>(track_id: &str, file_path: P) -> Resul
         hook_candidates: Vec::new(),
         timeline_alignment: None,
         profile_version: 5,
+        predicted_beatgrid_ms: bg_validation.predicted_beatgrid_ms,
+        beatgrid_validation_tier: bg_validation.validation_tier,
+        downbeat_phase_confirmed: bg_validation.downbeat_phase_confirmed,
+        bar_structure_confirmed: bg_validation.bar_structure_confirmed,
+        matched_beat_ratio: bg_validation.matched_beat_ratio,
+        median_residual_ms: bg_validation.median_residual_ms,
+        p90_residual_ms: bg_validation.p90_residual_ms,
+        snapped_beats_count: bg_validation.snapped_beats_count,
+        onset_agreement_score: bg_validation.onset_agreement_score,
+        periodicity_consistency: bg_validation.periodicity_consistency,
+        drift_stability_score: bg_validation.drift_stability_score,
     };
 
     let phrase_markers = phrase_res.phrases;
@@ -165,5 +180,58 @@ pub fn analyze_track_file<P: AsRef<Path>>(track_id: &str, file_path: P) -> Resul
         sample_rate: decoded.sample_rate,
         channels: decoded.channels,
     })
+}
+
+#[cfg(test)]
+mod stage2_real_audio_tests {
+    use super::*;
+
+    #[test]
+    fn real_cached_mp3_validation_measures_audio_evidence() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("dhun_temp_cache");
+        if !dir.is_dir() {
+            return;
+        }
+
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("mp3"))
+            .collect();
+        files.sort();
+        files.truncate(3);
+
+        for mp3 in &files {
+            let name = mp3.file_name().unwrap().to_string_lossy().to_string();
+            let res = analyze_track_file(&name, mp3).expect("analyze real mp3");
+            let tp = &res.timing_profile;
+            println!(
+                "REAL_AUDIO_AUDIT file={} bpm={:.1} tier={} conf={:.2} matched={:.3} med_res={:.1}ms p90_res={:.1}ms onset={:.3} period={:.3} drift_stab={:.3} snapped={} db_ok={} bar_ok={}",
+                name,
+                tp.average_bpm,
+                tp.beatgrid_validation_tier,
+                tp.beatgrid_confidence,
+                tp.matched_beat_ratio,
+                tp.median_residual_ms,
+                tp.p90_residual_ms,
+                tp.onset_agreement_score,
+                tp.periodicity_consistency,
+                tp.drift_stability_score,
+                tp.snapped_beats_count,
+                tp.downbeat_phase_confirmed,
+                tp.bar_structure_confirmed
+            );
+            assert_eq!(tp.predicted_beatgrid_ms.len(), tp.beat_timestamps_ms.len());
+            assert!(matches!(
+                tp.beatgrid_validation_tier.as_str(),
+                "predicted" | "audio_validated" | "verified_bar_structure"
+            ));
+            assert!(tp.beatgrid_confidence >= 0.15 && tp.beatgrid_confidence <= 0.98);
+        }
+    }
 }
 

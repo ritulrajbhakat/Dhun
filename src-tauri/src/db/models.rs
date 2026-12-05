@@ -189,6 +189,33 @@ pub struct TrackTimingProfile {
     pub timeline_alignment: Option<TimelineAlignment>,
     #[serde(default = "default_profile_version_4")]
     pub profile_version: i32,
+    // Stage 2 Multi-Evidence Beatgrid Validation (predicted -> audio_validated -> verified_bar_structure):
+    #[serde(default)]
+    pub predicted_beatgrid_ms: Vec<i64>,
+    #[serde(default = "default_validation_tier_predicted")]
+    pub beatgrid_validation_tier: String,
+    #[serde(default)]
+    pub downbeat_phase_confirmed: bool,
+    #[serde(default)]
+    pub bar_structure_confirmed: bool,
+    #[serde(default)]
+    pub matched_beat_ratio: f64,
+    #[serde(default)]
+    pub median_residual_ms: f64,
+    #[serde(default)]
+    pub p90_residual_ms: f64,
+    #[serde(default)]
+    pub snapped_beats_count: usize,
+    #[serde(default)]
+    pub onset_agreement_score: f64,
+    #[serde(default)]
+    pub periodicity_consistency: f64,
+    #[serde(default)]
+    pub drift_stability_score: f64,
+}
+
+fn default_validation_tier_predicted() -> String {
+    "predicted".to_string()
 }
 
 fn default_profile_version_4() -> i32 {
@@ -199,7 +226,7 @@ impl Default for TrackTimingProfile {
     fn default() -> Self {
         Self {
             average_bpm: 120.0,
-            beatgrid_confidence: 0.75,
+            beatgrid_confidence: 0.35,
             bpm_confidence: 0.85,
             downbeat_confidence: 0.80,
             downbeat_offset_ms: 0,
@@ -239,7 +266,18 @@ impl Default for TrackTimingProfile {
             mix_out_point_ms: 0,
             hook_candidates: Vec::new(),
             timeline_alignment: None,
-            profile_version: 4,
+            profile_version: 5,
+            predicted_beatgrid_ms: Vec::new(),
+            beatgrid_validation_tier: "predicted".to_string(),
+            downbeat_phase_confirmed: false,
+            bar_structure_confirmed: false,
+            matched_beat_ratio: 0.0,
+            median_residual_ms: 0.0,
+            p90_residual_ms: 0.0,
+            snapped_beats_count: 0,
+            onset_agreement_score: 0.0,
+            periodicity_consistency: 0.0,
+            drift_stability_score: 0.0,
         }
     }
 }
@@ -575,6 +613,68 @@ pub struct LocalPartyRoom {
     pub target_cache_capacity: i32,
     #[serde(default)]
     pub music_style: Option<String>,
+    #[serde(default = "default_queue_revision")]
+    pub queue_revision: i64,
+}
+
+fn default_queue_revision() -> i64 {
+    1
+}
+
+fn default_plan_dj_level() -> i32 {
+    2
+}
+
+fn default_playback_rate_one() -> f64 {
+    1.0
+}
+
+fn default_bpm_rel_none() -> String {
+    "no_beatmatch".to_string()
+}
+
+fn default_section_phrase() -> String {
+    "phrase".to_string()
+}
+
+fn default_section_intro() -> String {
+    "intro".to_string()
+}
+
+fn default_vocal_policy_avoid() -> String {
+    "avoid_vocal_clash".to_string()
+}
+
+fn default_vocal_handover_clean() -> String {
+    "clean_instrumental".to_string()
+}
+
+fn default_duration_beats_16() -> u32 {
+    16
+}
+
+fn default_empty_json_obj() -> String {
+    "{}".to_string()
+}
+
+fn default_min_listening_sec() -> f64 {
+    12.0
+}
+
+fn default_min_hook_exposure_sec() -> f64 {
+    12.0
+}
+
+fn default_target_window_sec() -> f64 {
+    135.0
+}
+
+fn default_max_exposure_sec() -> f64 {
+    180.0
+}
+
+fn default_beatmix_or_fallback() -> String {
+    "fallback".to_string()
 }
 
 fn default_party_size() -> String {
@@ -714,6 +814,14 @@ impl Default for LocalRoomSubmission {
     }
 }
 
+fn default_pairwise_plan_status() -> String {
+    "planned".to_string()
+}
+
+fn default_transition_outcome_status() -> String {
+    "executed".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairwiseTransitionPlanRecord {
     pub id: String,
@@ -736,6 +844,80 @@ pub struct PairwiseTransitionPlanRecord {
     pub confidence: f64,
     pub is_safe_beatmix: bool,
     pub fallback_technique: Option<String>,
+    /// Pre-execution lifecycle state:
+    /// `'not_started' | 'analysing' | 'planned' | 'verified' | 'fallback_required' | 'failed'`
+    #[serde(default = "default_pairwise_plan_status")]
+    pub status: String,
+    /// True ONLY when musical beatmatch/alignment/cue validation passed.
+    #[serde(default)]
+    pub beatmix_ready: bool,
+    /// True when safe non-beatmatch or verified handover cue plan is executable.
+    #[serde(default)]
+    pub fallback_ready: bool,
+    /// True when either beatmix_ready or fallback_ready permits safe playback execution.
+    #[serde(default)]
+    pub transition_executable: bool,
+    // Stage 3 Plan Identity & Revision Binding:
+    #[serde(default)]
+    pub from_audio_fingerprint: String,
+    #[serde(default)]
+    pub to_audio_fingerprint: String,
+    #[serde(default)]
+    pub from_analysis_version: i32,
+    #[serde(default)]
+    pub to_analysis_version: i32,
+    #[serde(default = "default_plan_dj_level")]
+    pub dj_level: i32,
+    #[serde(default)]
+    pub mood_id: String,
+    #[serde(default = "default_queue_revision")]
+    pub queue_revision: i64,
+    #[serde(default)]
+    pub superseded: bool,
+    // Stage 4 Authoritative Audio Execution Contract:
+    #[serde(default = "default_playback_rate_one")]
+    pub incoming_playback_rate: f64,
+    #[serde(default = "default_playback_rate_one")]
+    pub outgoing_target_rate: f64,
+    #[serde(default)]
+    pub beat_alignment_offset_sec: f64,
+    #[serde(default)]
+    pub scheduled_execution_sec: f64,
+    #[serde(default = "default_bpm_rel_none")]
+    pub bpm_relationship: String,
+    #[serde(default)]
+    pub current_bpm: Option<f64>,
+    #[serde(default)]
+    pub incoming_bpm: Option<f64>,
+    #[serde(default = "default_section_phrase")]
+    pub outgoing_section_type: String,
+    #[serde(default = "default_section_intro")]
+    pub incoming_section_type: String,
+    #[serde(default = "default_vocal_policy_avoid")]
+    pub vocal_overlap_policy: String,
+    #[serde(default = "default_vocal_handover_clean")]
+    pub vocal_handover_type: String,
+    #[serde(default = "default_duration_beats_16")]
+    pub duration_beats: u32,
+    #[serde(default = "default_empty_json_obj")]
+    pub eq_bass_handover_schedule_json: String,
+    // Stage 5 Independent Exposure Window Controls:
+    #[serde(default)]
+    pub from_cue_in_sec: f64,
+    #[serde(default = "default_min_listening_sec")]
+    pub min_listening_sec: f64,
+    #[serde(default = "default_min_hook_exposure_sec")]
+    pub min_hook_exposure_sec: f64,
+    #[serde(default = "default_target_window_sec")]
+    pub target_window_sec: f64,
+    #[serde(default = "default_max_exposure_sec")]
+    pub max_exposure_sec: f64,
+    #[serde(default)]
+    pub hook_verified: bool,
+    #[serde(default)]
+    pub selected_exit_reason: String,
+    #[serde(default)]
+    pub max_exposure_enforced: bool,
     pub created_at: i64,
 }
 
@@ -757,6 +939,37 @@ pub struct TransitionOutcomeRecord {
     pub error_detail: Option<String>,
     pub confidence: f64,
     pub feedback_score: f64,
+    /// Execution lifecycle outcome:
+    /// `'scheduled' | 'executed' | 'interrupted' | 'degraded' | 'failed'`
+    #[serde(default = "default_transition_outcome_status")]
+    pub status: String,
+    #[serde(default)]
+    pub planned_execution_sec: Option<f64>,
+    #[serde(default)]
+    pub actual_execution_sec: Option<f64>,
+    #[serde(default)]
+    pub timing_deviation_ms: Option<f64>,
+    #[serde(default)]
+    pub actual_listening_sec: Option<f64>,
+    #[serde(default)]
+    pub actual_hook_exposure_sec: Option<f64>,
+    // Stage 5 Exposure Enforcement & Exit Reason Outcomes:
+    #[serde(default = "default_min_listening_sec")]
+    pub min_listening_sec: f64,
+    #[serde(default = "default_min_hook_exposure_sec")]
+    pub min_hook_exposure_sec: f64,
+    #[serde(default = "default_target_window_sec")]
+    pub target_window_sec: f64,
+    #[serde(default = "default_max_exposure_sec")]
+    pub max_exposure_sec: f64,
+    #[serde(default)]
+    pub selected_exit_reason: String,
+    #[serde(default)]
+    pub max_exposure_enforced: bool,
+    #[serde(default)]
+    pub hook_verified: bool,
+    #[serde(default = "default_beatmix_or_fallback")]
+    pub beatmix_or_fallback: String,
     pub created_at: i64,
 }
 

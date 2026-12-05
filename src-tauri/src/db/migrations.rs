@@ -534,6 +534,109 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         info!("Migration v10 applied successfully.");
     }
 
+    if current_version < 11 {
+        // Stage 1: Separate pre-execution pairwise plan readiness from execution outcomes,
+        // distinguish beatmix_ready vs fallback_ready vs transition_executable, and remove legacy seed placeholders.
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN status TEXT NOT NULL DEFAULT 'planned'", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN beatmix_ready INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN fallback_ready INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN transition_executable INTEGER NOT NULL DEFAULT 0", []);
+
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN status TEXT NOT NULL DEFAULT 'executed'", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN planned_execution_sec REAL", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN actual_execution_sec REAL", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN timing_deviation_ms REAL", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN actual_listening_sec REAL", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN actual_hook_exposure_sec REAL", []);
+
+        // Remove legacy fabricated seed placeholders so rooms recompute real plans from engine DSP inputs
+        let _ = conn.execute("DELETE FROM pairwise_transition_plans WHERE id LIKE 'plan_seed_%'", []);
+
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (11, ?1, 'Stage 1: Truthful transition readiness states, separated beatmix/fallback readiness, and outcome telemetry')",
+            params![now],
+        )?;
+        info!("Migration v11 applied successfully.");
+    }
+
+    if current_version < 12 {
+        // Stage 3: Versioned rolling pairwise planner identity binding, queue_revision tracking, and invalidation.
+        let _ = conn.execute("ALTER TABLE local_party_rooms ADD COLUMN queue_revision INTEGER NOT NULL DEFAULT 1", []);
+
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN from_audio_fingerprint TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN to_audio_fingerprint TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN from_analysis_version INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN to_analysis_version INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN dj_level INTEGER NOT NULL DEFAULT 2", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN mood_id TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN queue_revision INTEGER NOT NULL DEFAULT 1", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pw_plans_room_active ON pairwise_transition_plans(room_id, superseded, from_submission_id, to_submission_id)",
+            [],
+        );
+
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (12, ?1, 'Stage 3: Versioned rolling pairwise transition planning and queue_revision invalidation')",
+            params![now],
+        )?;
+        info!("Migration v12 applied successfully.");
+    }
+
+    if current_version < 13 {
+        // Stage 4: Complete authoritative backend->WebAudio execution fields on pairwise_transition_plans.
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN incoming_playback_rate REAL NOT NULL DEFAULT 1.0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN outgoing_target_rate REAL NOT NULL DEFAULT 1.0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN beat_alignment_offset_sec REAL NOT NULL DEFAULT 0.0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN scheduled_execution_sec REAL NOT NULL DEFAULT 0.0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN bpm_relationship TEXT NOT NULL DEFAULT 'no_beatmatch'", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN current_bpm REAL", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN incoming_bpm REAL", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN outgoing_section_type TEXT NOT NULL DEFAULT 'phrase'", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN incoming_section_type TEXT NOT NULL DEFAULT 'intro'", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN vocal_overlap_policy TEXT NOT NULL DEFAULT 'avoid_vocal_clash'", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN vocal_handover_type TEXT NOT NULL DEFAULT 'clean_instrumental'", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN duration_beats INTEGER NOT NULL DEFAULT 16", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN eq_bass_handover_schedule_json TEXT NOT NULL DEFAULT '{}'", []);
+
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (13, ?1, 'Stage 4: Authoritative backend-to-WebAudio scheduling parameters on pairwise_transition_plans')",
+            params![now],
+        )?;
+        info!("Migration v13 applied successfully.");
+    }
+
+    if current_version < 14 {
+        // Stage 5: Independent 4-control exposure policies & verified-hook outcome telemetry.
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN from_cue_in_sec REAL NOT NULL DEFAULT 0.0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN min_listening_sec REAL NOT NULL DEFAULT 12.0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN min_hook_exposure_sec REAL NOT NULL DEFAULT 12.0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN target_window_sec REAL NOT NULL DEFAULT 135.0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN max_exposure_sec REAL NOT NULL DEFAULT 180.0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN hook_verified INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN selected_exit_reason TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE pairwise_transition_plans ADD COLUMN max_exposure_enforced INTEGER NOT NULL DEFAULT 0", []);
+
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN min_listening_sec REAL NOT NULL DEFAULT 12.0", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN min_hook_exposure_sec REAL NOT NULL DEFAULT 12.0", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN target_window_sec REAL NOT NULL DEFAULT 135.0", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN max_exposure_sec REAL NOT NULL DEFAULT 180.0", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN selected_exit_reason TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN max_exposure_enforced INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN hook_verified INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE transition_outcomes ADD COLUMN beatmix_or_fallback TEXT NOT NULL DEFAULT 'fallback'", []);
+
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (14, ?1, 'Stage 5: Independent minimum, hook, soft target, and hard max exposure controls & outcomes')",
+            params![now],
+        )?;
+        info!("Migration v14 applied successfully.");
+    }
+
     Ok(())
 }
 

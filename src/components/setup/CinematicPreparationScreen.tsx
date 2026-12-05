@@ -54,9 +54,16 @@ export const CinematicPreparationScreen: React.FC = () => {
 
   const openingCount = readinessMetrics?.opening_sequence_count ?? 3;
   const openingDurationSec = Math.round(readinessMetrics?.opening_duration_sec ?? 360);
-  const audioFilesVerified = readinessMetrics?.audio_files_verified ?? (cachedCount >= 3);
-  const dspVerified = readinessMetrics?.dsp_analysis_verified ?? (displayProgress >= 45);
-  const plansVerified = readinessMetrics?.transition_plans_verified ?? (displayProgress >= 70);
+  const audioFilesVerified = readinessMetrics?.audio_files_verified ?? false;
+  const dspVerified = readinessMetrics?.dsp_analysis_verified ?? false;
+  const beatmixReady =
+    readinessMetrics?.beatmix_ready ??
+    readinessMetrics?.transition_plans_verified ??
+    false;
+  const fallbackReady = readinessMetrics?.fallback_ready ?? false;
+  const plansExecutable =
+    readinessMetrics?.transition_executable ??
+    (beatmixReady || fallbackReady);
 
   const handleSkipToStage = async () => {
     if (cachedCount > 0 || isOpeningSetReady) {
@@ -259,13 +266,28 @@ export const CinematicPreparationScreen: React.FC = () => {
               </span>
             </div>
             <div className="flex items-center gap-2">
-              {plansVerified ? (
+              {beatmixReady ? (
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              ) : fallbackReady ? (
+                <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               ) : (
                 <Circle className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               )}
-              <span className={plansVerified ? 'text-slate-300' : 'text-slate-500'}>
-                Pairwise Phase Transitions
+              <span
+                className={
+                  beatmixReady
+                    ? 'text-emerald-300'
+                    : fallbackReady
+                    ? 'text-amber-300'
+                    : 'text-slate-500'
+                }
+                data-testid="prep-transition-dimension"
+              >
+                {beatmixReady
+                  ? 'Beatmix Ready (Verified Phase)'
+                  : plansExecutable
+                  ? 'Safe Fallback Ready (Non-Beatmix)'
+                  : 'Pairwise Transition Pending'}
               </span>
             </div>
           </div>

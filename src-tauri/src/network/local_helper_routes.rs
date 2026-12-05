@@ -33,12 +33,16 @@ use crate::db::models::{
 };
 use crate::db::Database;
 use crate::dj::decision_engine::{
-    plan_dj_transition, PartyDecisionContext, TempoQualityPolicy, TrackTransitionInput,
+    plan_dj_transition, PartyDecisionContext, TempoQualityPolicy,
     TransitionDecisionPlan,
 };
 use crate::dj::levels::{DjLevel, DjSkillProfile};
 use crate::dj::moods::{get_mood_by_id as get_mood_preset, get_preset_moods as get_all_mood_presets};
-use crate::dj::rolling_queue::{RollingQueueManager, RollingQueueSnapshot};
+use crate::dj::rolling_queue::{
+    build_pairwise_plan_from_engine, build_track_transition_input,
+    compute_track_audio_fingerprint, submission_has_verified_audio,
+    DEFAULT_ROLLING_LOOKAHEAD_PAIRS, RollingQueueManager, RollingQueueSnapshot,
+};
 use crate::dj::selector::{
     build_dj_recommendations, choose_technique_for_pair, compute_mood_energy_target,
     select_next_submission_without_interrupting, DjRecommendation,
@@ -49,6 +53,7 @@ use crate::library::cache::{
 };
 use crate::library::downloader::AudioDownloader;
 use crate::library::pipeline::{
+    apply_local_analysis_to_metadata, metadata_has_validated_beatgrid,
     stage_1_validate_and_identify, stage_2_lookup_existing_metadata,
     stage_4_cache_temporary_audio, stage_4_cache_temporary_audio_with_priority,
     stage_5_local_audio_analysis, stage_6_sync_metadata_only,
@@ -419,6 +424,9 @@ pub struct RoomReadinessResponse {
     pub audio_files_verified: bool,
     pub dsp_analysis_verified: bool,
     pub transition_plans_verified: bool,
+    pub beatmix_ready: bool,
+    pub fallback_ready: bool,
+    pub transition_executable: bool,
     pub real_progress_pct: u32,
     pub real_stage_label: String,
     pub candidate_pool_size: usize,
@@ -463,6 +471,10 @@ pub struct PlayableCandidatePointer {
     pub genre_tags: Vec<String>,
     pub sections: Vec<PhraseMarker>,
     pub timing_profile: Option<TrackTimingProfile>,
+    #[serde(default)]
+    pub audio_fingerprint: Option<String>,
+    #[serde(default)]
+    pub analysis_version: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -480,9 +492,35 @@ pub struct HostRoomDashboardResponse {
     pub pending_intake_jobs: usize,
     pub next_playable_candidate: Option<PlayableCandidatePointer>,
     pub transition_plan: Option<TransitionDecisionPlan>,
+    pub authoritative_plan: Option<PairwiseTransitionPlanRecord>,
+    pub active_adjacent_plans: Vec<PairwiseTransitionPlanRecord>,
     pub transition_style: String,
     pub cache_stats: LocalTempCacheStats,
     pub sync_overview: SyncStatusOverview,
+    #[serde(default)]
+    pub recent_transition_outcomes: Vec<TransitionOutcomeRecord>,
+    #[serde(default)]
+    pub track_analysis_diagnostics: Vec<TrackAnalysisDiagnostic>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TrackAnalysisDiagnostic {
+    pub submission_id: String,
+    pub song_id: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub bpm: Option<f64>,
+    pub bpm_confidence: f64,
+    pub beatgrid_confidence: f64,
+    pub beatgrid_validation_tier: String,
+    pub median_residual_ms: f64,
+    pub p90_residual_ms: f64,
+    pub drift_stability_score: f64,
+    pub onset_agreement_score: f64,
+    pub hook_verified: bool,
+    pub hook_count: usize,
+    pub acquisition_status: String,
+    pub dj_status: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -610,6 +648,11 @@ fn build_playable_pointer(
         .as_deref()
         .and_then(|sid| db.get_timing_profile_for_song(sid).ok())
         .flatten();
+    let audio_fingerprint = Some(compute_track_audio_fingerprint(sub, timing_profile.as_ref()));
+    let analysis_version = sub
+        .song_id
+        .as_deref()
+        .map(|sid| db.get_song_analysis_version(sid));
     let genre_tags: Vec<String> = serde_json::from_str(&sub.genre_tags_json).unwrap_or_default();
     Some(PlayableCandidatePointer {
         submission_id: sub.id.clone(),
@@ -624,56 +667,24 @@ fn build_playable_pointer(
         genre_tags,
         sections,
         timing_profile,
+        audio_fingerprint,
+        analysis_version,
     })
 }
 
-fn build_track_transition_input(
-    sub: &LocalRoomSubmission,
-    deck_id: usize,
-    db: &Database,
-) -> TrackTransitionInput {
-    let sections = sub
-        .song_id
-        .as_deref()
-        .and_then(|sid| db.get_phrase_markers_for_song(sid).ok())
-        .unwrap_or_default();
-    let timing_profile = sub
-        .song_id
-        .as_deref()
-        .and_then(|sid| db.get_timing_profile_for_song(sid).ok())
-        .flatten();
-    let genre_tags: Vec<String> = serde_json::from_str(&sub.genre_tags_json).unwrap_or_default();
-    let profile = crate::dj::selector::extract_musical_profile(
-        sub,
-        sub.bpm.unwrap_or(124.0),
-        sub.overall_energy.unwrap_or(0.70),
-    );
-    TrackTransitionInput {
-        track_id: sub.id.clone(),
-        deck_id,
-        title: sub.title.clone(),
-        artist: sub.artist.clone(),
-        duration_sec: (sub.duration_ms.unwrap_or(180_000) as f64 / 1000.0).max(10.0),
-        current_pos_sec: 0.0,
-        bpm: sub.bpm,
-        camelot_key: sub.camelot_key.clone(),
-        overall_energy: sub.overall_energy,
-        genre_tags,
-        sections,
-        timing_profile,
-        vocal_density: Some(profile.vocal_density),
-        is_electronic_dance: profile.is_electronic_dance,
-        is_acoustic_ballad: profile.is_acoustic,
-        is_percussion_heavy: profile.is_percussion_heavy,
-        predicted_energy_direction: None,
-        vocal_style: if profile.vocal_density >= 0.70 {
-            Some("dense_vocal".to_string())
-        } else if profile.vocal_density <= 0.25 {
-            Some("instrumental".to_string())
-        } else {
-            None
-        },
-    }
+/// Synchronously prepares Priority 1 (A→B) & Priority 2 (B→C) while invalidating stale
+/// or orphaned plans, and spawns background Priority 3 planning (C→D, D→E, ...).
+fn trigger_rolling_pairwise_planner(db: &Database, room_id: &str) {
+    let _ = RollingQueueManager::sync_rolling_pairwise_plans(room_id, db, 2);
+    let db_bg = db.clone();
+    let rid_bg = room_id.to_string();
+    tokio::spawn(async move {
+        let _ = RollingQueueManager::sync_rolling_pairwise_plans(
+            &rid_bg,
+            &db_bg,
+            DEFAULT_ROLLING_LOOKAHEAD_PAIRS,
+        );
+    });
 }
 
 fn evaluate_and_find_next_playable(
@@ -701,12 +712,29 @@ fn evaluate_and_find_next_playable(
     let target_energy = (compute_mood_energy_target(&primary_mood, elapsed_mins) + energy_bias).clamp(0.1, 1.0);
 
     let submissions = db.get_local_room_submissions(&room.room_id).unwrap_or_default();
-    let (scored, best_playable_id) = select_next_submission_without_interrupting(
+    let (scored, fallback_best_id) = select_next_submission_without_interrupting(
         &submissions,
         &primary_mood,
         secondary_mood.as_ref(),
         target_energy,
     );
+
+    let currently_playing = submissions.iter().find(|s| s.dj_status == "playing");
+    let rolling_slot_id = {
+        let target_pos = if currently_playing.is_some() { Some(1) } else { Some(0) };
+        submissions
+            .iter()
+            .find(|s| {
+                !s.is_vetoed
+                    && s.dj_status != "played"
+                    && s.dj_status != "skipped_unplayable"
+                    && s.acquisition_status == "cached_authorized"
+                    && s.cache_id.is_some()
+                    && s.queue_position == target_pos
+            })
+            .map(|s| s.id.clone())
+    };
+    let best_playable_id = rolling_slot_id.or(fallback_best_id);
 
     for (sid, sc) in &scored {
         let cur_status = submissions
@@ -949,28 +977,11 @@ pub async fn process_single_intake_job(state: &LocalHelperState, job: &Submissio
                 cached_entry = Some(entry);
             }
 
-            let needs_analysis = metadata.processing_status != "analyzed"
-                || metadata.original_bpm.is_none()
-                || metadata.camelot_key.is_none()
-                || metadata.beat_grid_json.is_none();
+            let needs_analysis = !metadata_has_validated_beatgrid(&metadata);
 
             if needs_analysis {
                 if let Ok(analysis) = stage_5_local_audio_analysis(audio_path, &metadata.song_id) {
-                    metadata.duration_ms = analysis.duration_ms;
-                    metadata.original_bpm = Some(analysis.original_bpm);
-                    metadata.half_time_bpm = Some(analysis.half_time_bpm);
-                    metadata.double_time_bpm = Some(analysis.double_time_bpm);
-                    metadata.bpm_confidence = Some(analysis.bpm_confidence);
-                    metadata.musical_key = Some(analysis.musical_key.clone());
-                    metadata.camelot_key = Some(analysis.camelot_key.clone());
-                    metadata.key_confidence = Some(analysis.key_confidence);
-                    metadata.beat_grid_json = Some(analysis.beat_grid_json.clone());
-                    metadata.phrase_markers_json = Some(analysis.phrase_markers_json.clone());
-                    metadata.overall_energy = Some(analysis.overall_energy);
-                    metadata.danceability = Some(analysis.danceability);
-                    metadata.analysis_confidence =
-                        ((analysis.bpm_confidence + analysis.key_confidence) / 2.0).clamp(0.0, 1.0);
-                    metadata.processing_status = "analyzed".to_string();
+                    apply_local_analysis_to_metadata(&mut metadata, &analysis);
                     metadata_source = "local_analysis".to_string();
 
                     let _ = state.db.upsert_global_song_metadata(
@@ -1048,10 +1059,14 @@ pub async fn process_single_intake_job(state: &LocalHelperState, job: &Submissio
         .db
         .update_submission_intake_job_status(&job.id, final_job_status, final_err);
 
-    // Re-evaluate DJ recommendations and push real-time WebSocket notification reflecting DB truth
+    // Bump revision & reconcile rolling queue + pairwise planner when intake resolves
     if let Ok(Some(room)) = state.db.get_local_party_room(&job.room_id) {
         if room.status != "closed" {
-            let _ = evaluate_and_find_next_playable(&room, &state.db);
+            let _ = state.db.increment_room_queue_revision(&job.room_id);
+            let updated_room = state.db.get_local_party_room(&job.room_id).ok().flatten().unwrap_or(room);
+            let _ = RollingQueueManager::reconcile_rolling_queue(&job.room_id, &state.db, &updated_room);
+            trigger_rolling_pairwise_planner(&state.db, &job.room_id);
+            let _ = evaluate_and_find_next_playable(&updated_room, &state.db);
         }
     }
 
@@ -1289,6 +1304,7 @@ pub async fn create_local_room(
         attendee_count,
         target_cache_capacity,
         music_style: req.music_style,
+        queue_revision: 1,
     };
 
     state.db.create_local_party_room(&room).map_err(|e| {
@@ -1434,6 +1450,110 @@ pub async fn get_host_room_dashboard(
             failed_count: 0,
         });
 
+    let active_adjacent_plans = RollingQueueManager::sync_rolling_pairwise_plans(&room_id, &state.db, 2)
+        .unwrap_or_default();
+    let authoritative_plan = {
+        let cur = submissions.iter().find(|s| s.dj_status == "playing" || s.queue_position == Some(0));
+        let nxt = next_playable_candidate
+            .as_ref()
+            .filter(|p| cur.map_or(true, |c| p.submission_id != c.id))
+            .and_then(|p| submissions.iter().find(|s| s.id == p.submission_id))
+            .or_else(|| {
+                submissions
+                    .iter()
+                    .find(|s| s.queue_position == Some(1) && !s.is_vetoed && cur.map_or(true, |c| s.id != c.id))
+            });
+        match (cur, nxt) {
+            (Some(c), Some(n)) => active_adjacent_plans
+                .iter()
+                .find(|p| p.from_submission_id == c.id && p.to_submission_id == n.id)
+                .cloned()
+                .or_else(|| {
+                    state
+                        .db
+                        .get_pairwise_transition_plan(&room_id, &c.id, &n.id)
+                        .unwrap_or(None)
+                })
+                .or_else(|| {
+                    active_adjacent_plans
+                        .iter()
+                        .find(|p| p.from_submission_id == c.id)
+                        .cloned()
+                })
+                .or_else(|| active_adjacent_plans.first().cloned()),
+            _ => active_adjacent_plans.first().cloned(),
+        }
+    };
+
+    let recent_transition_outcomes = state
+        .db
+        .get_recent_transition_outcomes(&room_id, 12)
+        .unwrap_or_default();
+
+    let track_analysis_diagnostics: Vec<TrackAnalysisDiagnostic> = submissions
+        .iter()
+        .filter(|s| !s.is_vetoed)
+        .map(|s| {
+            let profile_opt = s
+                .song_id
+                .as_deref()
+                .and_then(|sid| state.db.get_timing_profile_for_song(sid).ok().flatten());
+            match profile_opt {
+                Some(tp) => {
+                    let verified_hooks = tp
+                        .hook_candidates
+                        .iter()
+                        .filter(|c| {
+                            (c.is_aligned_hook
+                                || matches!(
+                                    c.alignment_status,
+                                    crate::db::models::TimelineAlignmentStatus::Verified
+                                ))
+                                && (c.is_musical_hook || c.is_audience_popular)
+                                && c.combined_hook_score >= 0.55
+                        })
+                        .count();
+                    TrackAnalysisDiagnostic {
+                        submission_id: s.id.clone(),
+                        song_id: s.song_id.clone(),
+                        title: s.title.clone(),
+                        artist: s.artist.clone(),
+                        bpm: s.bpm.or(Some(tp.average_bpm)),
+                        bpm_confidence: tp.bpm_confidence,
+                        beatgrid_confidence: tp.beatgrid_confidence,
+                        beatgrid_validation_tier: tp.beatgrid_validation_tier,
+                        median_residual_ms: tp.median_residual_ms,
+                        p90_residual_ms: tp.p90_residual_ms,
+                        drift_stability_score: tp.drift_stability_score,
+                        onset_agreement_score: tp.onset_agreement_score,
+                        hook_verified: verified_hooks > 0,
+                        hook_count: tp.hook_candidates.len(),
+                        acquisition_status: s.acquisition_status.clone(),
+                        dj_status: s.dj_status.clone(),
+                    }
+                }
+                None => TrackAnalysisDiagnostic {
+                    submission_id: s.id.clone(),
+                    song_id: s.song_id.clone(),
+                    title: s.title.clone(),
+                    artist: s.artist.clone(),
+                    bpm: s.bpm,
+                    bpm_confidence: if s.bpm.is_some() { 0.4 } else { 0.0 },
+                    beatgrid_confidence: 0.0,
+                    beatgrid_validation_tier: "predicted".to_string(),
+                    median_residual_ms: 0.0,
+                    p90_residual_ms: 0.0,
+                    drift_stability_score: 0.0,
+                    onset_agreement_score: 0.0,
+                    hook_verified: false,
+                    hook_count: 0,
+                    acquisition_status: s.acquisition_status.clone(),
+                    dj_status: s.dj_status.clone(),
+                },
+            }
+        })
+        .collect();
+
     Ok(Json(HostRoomDashboardResponse {
         room,
         dj_level_name: lvl.display_name().to_string(),
@@ -1448,9 +1568,13 @@ pub async fn get_host_room_dashboard(
         pending_intake_jobs,
         next_playable_candidate,
         transition_plan,
+        authoritative_plan,
+        active_adjacent_plans,
         transition_style,
         cache_stats,
         sync_overview,
+        recent_transition_outcomes,
+        track_analysis_diagnostics,
     }))
 }
 
@@ -1485,6 +1609,8 @@ pub async fn start_local_room(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let updated = state.db.get_local_party_room(&room_id).unwrap().unwrap();
+    let _ = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &updated);
+    trigger_rolling_pairwise_planner(&state.db, &room_id);
     state.broadcast_event(
         &room_id,
         "room.status_changed",
@@ -1794,48 +1920,19 @@ pub fn seed_room_tracks_internal(
         }
     }
 
-    // Ensure pairwise transition plans exist for cached opening sequence items
-    let opening_cached: Vec<LocalRoomSubmission> = state
+    // Reconcile rolling queue and run Priority 1->2 pairwise planning + async Priority 3 lookahead
+    let refreshed_room = state
         .db
-        .get_local_room_submissions(&room.room_id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| s.is_opening_sequence && s.acquisition_status == "cached_authorized")
-        .collect();
-
-    if opening_cached.len() >= 2 {
-        for w in opening_cached.windows(2) {
-            let from_sub = &w[0];
-            let to_sub = &w[1];
-            if state.db.get_pairwise_transition_plan(&room.room_id, &from_sub.id, &to_sub.id).unwrap_or(None).is_none() {
-                let from_dur = (from_sub.duration_ms.unwrap_or(240000) as f64) / 1000.0;
-                let plan = PairwiseTransitionPlanRecord {
-                    id: format!("plan_seed_{}_{}", &from_sub.id[..6.min(from_sub.id.len())], &to_sub.id[..6.min(to_sub.id.len())]),
-                    room_id: room.room_id.clone(),
-                    from_submission_id: from_sub.id.clone(),
-                    to_submission_id: to_sub.id.clone(),
-                    from_cue_out_sec: (from_dur - 16.0).max(10.0),
-                    to_cue_in_sec: 0.0,
-                    primary_technique: "timed_bass_swap".to_string(),
-                    primary_duration_sec: 16.0,
-                    alternative_techniques_json: "[\"eq3_handover\",\"filter_sweep_echo\"]".to_string(),
-                    tempo_compatibility: 0.95,
-                    beatgrid_confidence: 0.92,
-                    downbeat_aligned: true,
-                    beat_phase_aligned: true,
-                    transient_aligned: true,
-                    phrase_compatible: true,
-                    vocal_overlap_safe: true,
-                    energy_progression: "build".to_string(),
-                    confidence: 0.94,
-                    is_safe_beatmix: true,
-                    fallback_technique: Some("quick_cut".to_string()),
-                    created_at: now,
-                };
-                let _ = state.db.save_pairwise_transition_plan(&plan);
-            }
-        }
-    }
+        .get_local_party_room(&room.room_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| room.clone());
+    let _ = RollingQueueManager::reconcile_rolling_queue(&room.room_id, &state.db, &refreshed_room);
+    let _ = RollingQueueManager::sync_rolling_pairwise_plans(
+        &room.room_id,
+        &state.db,
+        DEFAULT_ROLLING_LOOKAHEAD_PAIRS,
+    );
 
     (newly_seeded, cached_count, needs_intake_worker)
 }
@@ -1960,24 +2057,7 @@ pub async fn get_room_readiness(
     let mut total_opening_sec = 0.0;
 
     for sub in &opening_subs {
-        let mut file_ok = false;
-        if let Some(ref cid) = sub.cache_id {
-            if let Ok(Some(entry)) = state.db.get_local_temp_cache_entry(cid) {
-                let p = std::path::Path::new(&entry.file_path);
-                if p.is_file() && std::fs::metadata(p).map(|m| m.len() > 1024).unwrap_or(false) {
-                    file_ok = true;
-                }
-            }
-        }
-        if !file_ok {
-            if let Some(ref lpath) = sub.local_cache_path {
-                let p = std::path::Path::new(lpath);
-                if p.is_file() && std::fs::metadata(p).map(|m| m.len() > 1024).unwrap_or(false) {
-                    file_ok = true;
-                }
-            }
-        }
-        if file_ok {
+        if submission_has_verified_audio(sub, &state.db) {
             verified_files_count += 1;
         }
         if sub.bpm.is_some() && sub.duration_ms.unwrap_or(0) > 0 {
@@ -1986,32 +2066,43 @@ pub async fn get_room_readiness(
         }
     }
 
-    // Stage 3 & 4: Check pairwise transition plans between opening tracks
-    let mut transition_plans_count = 0;
-    if opening_subs.len() >= 2 {
-        if let Ok(Some(_)) = state.db.get_pairwise_transition_plan(&room_id, &opening_subs[0].id, &opening_subs[1].id) {
-            transition_plans_count += 1;
-        }
-    }
-    if opening_subs.len() >= 3 {
-        if let Ok(Some(_)) = state.db.get_pairwise_transition_plan(&room_id, &opening_subs[1].id, &opening_subs[2].id) {
-            transition_plans_count += 1;
+    // Stage 3 & 4: Check actual executable pairwise transition plans between opening tracks
+    // Separating verified beatmix pairs from safe fallback handover pairs.
+    let mut opening_top3: Vec<&LocalRoomSubmission> = opening_subs.iter().copied().collect();
+    opening_top3.sort_by_key(|s| s.queue_position.unwrap_or(i32::MAX));
+    opening_top3.truncate(3);
+    let required_pairs = opening_top3.len().saturating_sub(1);
+    let mut executable_pairs_count = 0usize;
+    let mut beatmix_verified_pairs_count = 0usize;
+
+    for w in opening_top3.windows(2) {
+        if let Ok(Some(plan)) = state.db.get_pairwise_transition_plan(&room_id, &w[0].id, &w[1].id) {
+            let pair_exec = plan.transition_executable
+                && matches!(plan.status.as_str(), "verified" | "fallback_required");
+            let pair_beatmix =
+                pair_exec && plan.beatmix_ready && plan.status == "verified" && plan.is_safe_beatmix;
+            if pair_exec {
+                executable_pairs_count += 1;
+            }
+            if pair_beatmix {
+                beatmix_verified_pairs_count += 1;
+            }
         }
     }
 
-    // Real mathematical progress calculation across genuine preparation stages:
+    // Real mathematical progress calculation across genuine preparation stages (zero inflation):
     // - Candidate selection (target 3): 20%
     // - Physical file presence & integrity (target 3): 25%
     // - DSP analysis (BPM, key, beatgrid) (target 3): 25%
-    // - Pairwise transition plans (target 2 plans or auto-planned): 15%
+    // - Executable pairwise transition plans (target 2 adjacent pairs): 15%
     // - Planned playable content check (approx 5-6 min content or verified buffer): 15%
     let selection_pct = ((opening_subs.len().min(3) as f64) / 3.0) * 20.0;
     let files_pct = ((verified_files_count.min(3) as f64) / 3.0) * 25.0;
     let dsp_pct = ((verified_dsp_count.min(3) as f64) / 3.0) * 25.0;
-    let transition_pct = if opening_subs.len() < 2 {
+    let transition_pct = if required_pairs == 0 {
         0.0
     } else {
-        ((transition_plans_count.min(2) + 1).min(2) as f64 / 2.0) * 15.0
+        ((executable_pairs_count.min(2) as f64) / 2.0) * 15.0
     };
     let duration_pct = if total_opening_sec >= 300.0 || (opening_subs.len() >= 3 && verified_files_count >= 3) {
         15.0
@@ -2023,25 +2114,31 @@ pub async fn get_room_readiness(
 
     let real_progress_pct = (selection_pct + files_pct + dsp_pct + transition_pct + duration_pct).round().min(100.0) as u32;
 
-    let real_stage_label = if real_progress_pct < 20 {
+    let audio_files_verified = verified_files_count >= opening_subs.len().max(1);
+    let dsp_analysis_verified = verified_dsp_count >= opening_subs.len().max(1);
+    let beatmix_ready = required_pairs > 0 && beatmix_verified_pairs_count >= required_pairs;
+    let fallback_ready = required_pairs > 0 && executable_pairs_count >= required_pairs;
+    let transition_executable = beatmix_ready || fallback_ready;
+    let transition_plans_verified = transition_executable;
+
+    let real_stage_label = if opening_subs.len() < 3 && real_progress_pct < 20 {
         "Selecting Opening Sequence Candidates...".to_string()
-    } else if real_progress_pct < 45 {
+    } else if !audio_files_verified {
         format!("Acquiring & Verifying Physical Audio Buffers ({} of 3 verified)...", verified_files_count)
-    } else if real_progress_pct < 70 {
+    } else if !dsp_analysis_verified {
         "Verifying DSP Analysis, BPM, Musical Key & Downbeats...".to_string()
-    } else if real_progress_pct < 85 {
+    } else if !transition_executable {
         "Computing Pairwise Transition Plans & Safe Fallbacks...".to_string()
     } else if real_progress_pct < 100 {
         format!("Preparing Opening Set Buffers ({:.0}s planned playable content)...", total_opening_sec)
+    } else if beatmix_ready {
+        "Opening Set Verified (Beatmix Ready) & Playback Engine Ready!".to_string()
     } else {
-        "Opening Set Verified & Playback Engine Ready!".to_string()
+        "Opening Set Ready (Safe Fallback Handover Plans Active)".to_string()
     };
 
-    let audio_files_verified = verified_files_count >= opening_subs.len().max(1);
-    let dsp_analysis_verified = verified_dsp_count >= opening_subs.len().max(1);
-    let transition_plans_verified = transition_plans_count > 0 || opening_subs.len() >= 2;
-
-    let opening_set_ready = verified_files_count >= 1 && verified_dsp_count >= 1 && real_progress_pct >= 75;
+    let opening_set_ready =
+        verified_files_count >= 1 && verified_dsp_count >= 1 && transition_executable && real_progress_pct >= 75;
     let next_deck_ready = verified_files_count >= 2 && verified_dsp_count >= 2;
 
     let first_playable = unplayed_cached.first().map(|s| PlayableCandidateSummary {
@@ -2082,6 +2179,9 @@ pub async fn get_room_readiness(
         audio_files_verified,
         dsp_analysis_verified,
         transition_plans_verified,
+        beatmix_ready,
+        fallback_ready,
+        transition_executable,
         real_progress_pct,
         real_stage_label,
         candidate_pool_size: submissions.len(),
@@ -2235,7 +2335,11 @@ pub async fn update_local_room_config(
         .update_local_room_config(&room_id, new_level, &new_mood, new_secondary.as_deref())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let _ = state.db.increment_room_queue_revision(&room_id);
     let updated = state.db.get_local_party_room(&room_id).unwrap().unwrap();
+    let _ = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &updated);
+    trigger_rolling_pairwise_planner(&state.db, &room_id);
+
     state.broadcast_event(
         &room_id,
         "room.config_updated",
@@ -2544,9 +2648,35 @@ pub async fn record_dj_playback_event(
         );
     }
 
+    // Rolling Queue reconciliation & automatic queue progression BEFORE selecting next_playable_candidate
+    // so protected Slot 1 matches the authoritative A->B pairwise transition plan:
+    let rolling_snapshot = if req.event == "played" {
+        RollingQueueManager::advance_on_playback_end(&room_id, &req.submission_id, &state.db).ok()
+    } else {
+        if req.event == "decode_failed" {
+            let _ = state.db.increment_room_queue_revision(&room_id);
+        }
+        let latest_room = state
+            .db
+            .get_local_party_room(&room_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| room.clone());
+        let snap = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &latest_room).ok();
+        trigger_rolling_pairwise_planner(&state.db, &room_id);
+        snap
+    };
+
+    let eval_room = state
+        .db
+        .get_local_party_room(&room_id)
+        .ok()
+        .flatten()
+        .unwrap_or(room);
+
     // Re-evaluate remaining playable candidates (excluding restricted & already-played tracks)
     let (_, next_playable_candidate, transition_style, recommendations) =
-        evaluate_and_find_next_playable(&room, &state.db);
+        evaluate_and_find_next_playable(&eval_room, &state.db);
 
     // Notify host WebSocket (and if this submission belonged to a guest, notify ONLY that guest!)
     let guest_target = if target_sub.submitted_by_type == "guest" {
@@ -2566,13 +2696,6 @@ pub async fn record_dj_playback_event(
             "error_detail": req.error_detail
         }),
     );
-
-    // Rolling Queue reconciliation & automatic queue progression:
-    let rolling_snapshot = if req.event == "played" {
-        RollingQueueManager::advance_on_playback_end(&room_id, &req.submission_id, &state.db).ok()
-    } else {
-        RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &room).ok()
-    };
 
     if let Some(ref snapshot) = rolling_snapshot {
         state.broadcast_event(
@@ -2632,8 +2755,16 @@ pub async fn veto_room_submission(
                 &format!("Host vetoed mutable track '{}'", sub_id),
             );
 
-            let snapshot = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &room)
+            let _ = state.db.increment_room_queue_revision(&room_id);
+            let latest_room = state
+                .db
+                .get_local_party_room(&room_id)
+                .ok()
+                .flatten()
+                .unwrap_or(room);
+            let snapshot = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &latest_room)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            trigger_rolling_pairwise_planner(&state.db, &room_id);
 
             state.broadcast_event(
                 &room_id,
@@ -2673,8 +2804,49 @@ pub async fn get_rolling_queue_handler(
 pub async fn save_or_get_transition_plan(
     State(state): State<Arc<LocalHelperState>>,
     Path(room_id): Path<String>,
-    Json(plan): Json<PairwiseTransitionPlanRecord>,
+    Json(mut plan): Json<PairwiseTransitionPlanRecord>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if plan.room_id.is_empty() {
+        plan.room_id = room_id.clone();
+    }
+    if let Ok(Some(room)) = state.db.get_local_party_room(&room_id) {
+        if plan.mood_id.is_empty() {
+            plan.mood_id = room.primary_mood_id.clone();
+            plan.dj_level = room.dj_level;
+            plan.queue_revision = room.queue_revision.max(1);
+        }
+        if plan.from_audio_fingerprint.is_empty() || plan.to_audio_fingerprint.is_empty() {
+            if let Ok(subs) = state.db.get_local_room_submissions(&room_id) {
+                if let Some(fs) = subs.iter().find(|s| s.id == plan.from_submission_id) {
+                    let ftp = fs
+                        .song_id
+                        .as_deref()
+                        .and_then(|sid| state.db.get_timing_profile_for_song(sid).ok())
+                        .flatten();
+                    plan.from_audio_fingerprint = compute_track_audio_fingerprint(fs, ftp.as_ref());
+                    plan.from_analysis_version = fs
+                        .song_id
+                        .as_deref()
+                        .map(|sid| state.db.get_song_analysis_version(sid))
+                        .unwrap_or(0);
+                }
+                if let Some(ts) = subs.iter().find(|s| s.id == plan.to_submission_id) {
+                    let ttp = ts
+                        .song_id
+                        .as_deref()
+                        .and_then(|sid| state.db.get_timing_profile_for_song(sid).ok())
+                        .flatten();
+                    plan.to_audio_fingerprint = compute_track_audio_fingerprint(ts, ttp.as_ref());
+                    plan.to_analysis_version = ts
+                        .song_id
+                        .as_deref()
+                        .map(|sid| state.db.get_song_analysis_version(sid))
+                        .unwrap_or(0);
+                }
+            }
+        }
+    }
+    plan.superseded = false;
     state
         .db
         .save_pairwise_transition_plan(&plan)
@@ -2682,22 +2854,36 @@ pub async fn save_or_get_transition_plan(
 
     Ok(Json(serde_json::json!({
         "success": true,
-        "plan_id": plan.id
+        "plan_id": plan.id,
+        "status": plan.status,
+        "beatmix_ready": plan.beatmix_ready,
+        "fallback_ready": plan.fallback_ready,
+        "transition_executable": plan.transition_executable,
+        "queue_revision": plan.queue_revision
     })))
 }
 
 pub async fn record_transition_outcome_handler(
     State(state): State<Arc<LocalHelperState>>,
     Path(room_id): Path<String>,
-    Json(outcome): Json<TransitionOutcomeRecord>,
+    Json(mut outcome): Json<TransitionOutcomeRecord>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if outcome.room_id.is_empty() {
+        outcome.room_id = room_id.clone();
+    }
+    if outcome.interrupted && outcome.status == "executed" {
+        outcome.status = "interrupted".to_string();
+    }
     state
         .db
         .record_transition_outcome(&outcome)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     // Bounded continuous-improvement feedback loop
-    if outcome.vocal_phrase_cut || outcome.interrupted {
+    if outcome.vocal_phrase_cut
+        || outcome.interrupted
+        || matches!(outcome.status.as_str(), "interrupted" | "failed")
+    {
         let _ = state.db.apply_bounded_adaptation(
             &room_id,
             "technique_preference",
@@ -3084,6 +3270,8 @@ pub async fn submit_song_to_local_room(
     }
 
     let (scored, _, _, _) = evaluate_and_find_next_playable(&room, &state.db);
+    let _ = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &room);
+    trigger_rolling_pairwise_planner(&state.db, &room_id);
     let this_score = scored
         .iter()
         .find(|(sid, _)| sid == &submission_id)
@@ -3164,6 +3352,8 @@ pub async fn evaluate_dj_candidate_pool(
 
     let (scored, next_playable_candidate, transition_style, recommendations) =
         evaluate_and_find_next_playable(&room, &state.db);
+    let _ = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &room);
+    trigger_rolling_pairwise_planner(&state.db, &room_id);
     let prepared_next_submission_id = next_playable_candidate
         .as_ref()
         .map(|p| p.submission_id.clone());
@@ -3621,4 +3811,452 @@ pub fn create_local_helper_router(state: Arc<LocalHelperState>) -> Router {
             local_security_and_cors_middleware,
         ))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod stage1_readiness_tests {
+    use super::*;
+    use crate::db::models::{GlobalSongMetadata, MeterAnalysis, TrackTimingProfile};
+
+    fn make_test_state() -> (Arc<LocalHelperState>, std::path::PathBuf) {
+        let temp_dir = std::env::temp_dir().join(format!("dhun_stage1_test_{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let db = Database::new_in_memory().expect("in-memory sqlite db");
+        let sync_mgr = MetadataSyncManager::new(None, None).expect("sync manager");
+        let state = Arc::new(LocalHelperState::new(
+            db,
+            47821,
+            temp_dir.clone(),
+            sync_mgr,
+            Some(Some("127.0.0.1".to_string())),
+            vec!["http://localhost:1420".to_string()],
+        ));
+        (state, temp_dir)
+    }
+
+    fn write_dummy_audio_file(dir: &std::path::Path, name: &str) -> String {
+        let path = dir.join(name);
+        let bytes = vec![0x42u8; 4096];
+        std::fs::write(&path, bytes).expect("write dummy audio bytes");
+        path.to_string_lossy().to_string()
+    }
+
+    fn seed_test_room(db: &Database, room_id: &str) -> LocalPartyRoom {
+        let now = chrono::Utc::now().timestamp_millis();
+        let room = LocalPartyRoom {
+            room_id: room_id.to_string(),
+            room_code: "STAGE1".to_string(),
+            party_name: "Stage 1 Truth Test".to_string(),
+            status: "created".to_string(),
+            dj_level: 2,
+            primary_mood_id: "desi_club".to_string(),
+            secondary_mood_id: None,
+            host_token_hash: hash_secret("testhosthash"),
+            room_access_token_hash: "testaccesshash".to_string(),
+            created_at: now,
+            started_at: None,
+            closed_at: None,
+            updated_at: now,
+            party_size: "1-5".to_string(),
+            attendee_count: 4,
+            target_cache_capacity: 25,
+            music_style: None,
+            queue_revision: 1,
+        };
+        db.create_local_party_room(&room).expect("insert room");
+        room
+    }
+
+    fn insert_catalogue_profile(db: &Database, song_id: &str, bpm: f64, beatgrid_conf: f64) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let beat_interval_ms = (60_000.0 / bpm).round() as i64;
+        let beat_timestamps_ms: Vec<i64> = (0..16).map(|i| i * beat_interval_ms).collect();
+        let downbeat_timestamps_ms: Vec<i64> = beat_timestamps_ms.iter().step_by(4).copied().collect();
+        let mut tp = TrackTimingProfile::default();
+        tp.average_bpm = bpm;
+        tp.beatgrid_confidence = beatgrid_conf;
+        tp.bpm_confidence = beatgrid_conf;
+        tp.downbeat_confidence = beatgrid_conf;
+        tp.downbeat_offset_ms = 0;
+        tp.meter = MeterAnalysis {
+            beats_per_bar: 4,
+            meter_label: "4/4".to_string(),
+            confidence: beatgrid_conf,
+        };
+        tp.beat_timestamps_ms = beat_timestamps_ms;
+        tp.downbeat_timestamps_ms = downbeat_timestamps_ms;
+
+        let sections = vec![
+            PhraseMarker {
+                start_ms: 0,
+                end_ms: 20_000,
+                section_type: "intro".to_string(),
+                energy_level: 0.55,
+                vocal_activity: 0.10,
+                confidence: 0.90,
+                ..PhraseMarker::default()
+            },
+            PhraseMarker {
+                start_ms: 150_000,
+                end_ms: 180_000,
+                section_type: "outro".to_string(),
+                energy_level: 0.50,
+                vocal_activity: 0.10,
+                confidence: 0.90,
+                ..PhraseMarker::default()
+            },
+        ];
+
+        let meta = GlobalSongMetadata {
+            song_id: song_id.to_string(),
+            canonical_fingerprint: format!("fp_{}", song_id),
+            title: format!("Song {}", song_id),
+            artist: "Test Artist".to_string(),
+            version_tag: "original".to_string(),
+            duration_ms: 180_000,
+            original_bpm: Some(bpm),
+            half_time_bpm: Some(bpm / 2.0),
+            double_time_bpm: Some(bpm * 2.0),
+            bpm_confidence: Some(beatgrid_conf),
+            musical_key: Some("C Major".to_string()),
+            camelot_key: Some("8B".to_string()),
+            key_confidence: Some(0.90),
+            beat_grid_json: Some(serde_json::to_string(&tp).unwrap()),
+            phrase_markers_json: Some(serde_json::to_string(&sections).unwrap()),
+            overall_energy: Some(0.80),
+            danceability: Some(0.85),
+            genre_tags: vec!["Desi Remix".to_string()],
+            mood_tags: vec!["desi_club".to_string()],
+            analysis_version: 4,
+            analysis_confidence: beatgrid_conf,
+            processing_status: "analyzed".to_string(),
+            source_urls: vec![],
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_global_song_metadata(&meta, None)
+            .expect("insert global catalogue profile");
+    }
+
+    fn make_cached_submission(
+        room_id: &str,
+        sub_id: &str,
+        song_id: Option<&str>,
+        bpm: Option<f64>,
+        pos: i32,
+        audio_path: Option<String>,
+    ) -> LocalRoomSubmission {
+        let now = chrono::Utc::now().timestamp_millis();
+        LocalRoomSubmission {
+            id: sub_id.to_string(),
+            room_id: room_id.to_string(),
+            submitted_by_type: "host".to_string(),
+            submitted_by_id: "host_1".to_string(),
+            submitted_by_name: "Host".to_string(),
+            provider: "youtube".to_string(),
+            source_url: format!("https://youtube.com/watch?v={}", sub_id),
+            provider_video_id: sub_id.to_string(),
+            song_id: song_id.map(|s| s.to_string()),
+            title: format!("Track {}", sub_id),
+            artist: "Artist".to_string(),
+            version_tag: "original".to_string(),
+            thumbnail_url: None,
+            duration_ms: Some(180_000),
+            bpm,
+            half_time_bpm: None,
+            double_time_bpm: None,
+            musical_key: Some("C Major".to_string()),
+            camelot_key: Some("8B".to_string()),
+            overall_energy: Some(0.80),
+            danceability: Some(0.85),
+            genre_tags_json: "[\"Desi Remix\"]".to_string(),
+            mood_tags_json: "[\"desi_club\"]".to_string(),
+            metadata_source: "test".to_string(),
+            acquisition_status: if audio_path.is_some() {
+                "cached_authorized".to_string()
+            } else {
+                "awaiting_authorized_audio".to_string()
+            },
+            acquisition_note: None,
+            dj_status: "queued_for_dj".to_string(),
+            dj_score: 0.9,
+            local_cache_path: audio_path,
+            cache_id: None,
+            lifecycle_stage: "cached".to_string(),
+            queue_position: Some(pos),
+            is_opening_sequence: pos < 3,
+            is_protected: pos < 3,
+            is_vetoed: false,
+            vetoed_at: None,
+            meaningful_exposure_sec: 0.0,
+            hook_exposure_sec: 0.0,
+            listening_seconds: 0.0,
+            active_deck_id: None,
+            cache_lock_count: if pos < 3 { 1 } else { 0 },
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn pairwise_plan_refuses_fabricated_readiness_and_separates_beatmix_vs_fallback() {
+        let (state, temp_dir) = make_test_state();
+        let room = seed_test_room(&state.db, "room_stage1_plans");
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // 1. Missing physical audio -> status = 'not_started', non-executable, zero alignment
+        let sub_no_audio = make_cached_submission(&room.room_id, "s_no_audio", None, Some(128.0), 0, None);
+        let p_a = write_dummy_audio_file(&temp_dir, "a.mp3");
+        let sub_scalar_a = make_cached_submission(&room.room_id, "s_scalar_a", None, Some(128.0), 0, Some(p_a.clone()));
+        let plan_missing = build_pairwise_plan_from_engine(&room, &sub_no_audio, &sub_scalar_a, &state.db, now);
+        assert_eq!(plan_missing.status, "not_started");
+        assert!(!plan_missing.beatmix_ready);
+        assert!(!plan_missing.fallback_ready);
+        assert!(!plan_missing.transition_executable);
+        assert!(!plan_missing.is_safe_beatmix);
+        assert_eq!(plan_missing.beatgrid_confidence, 0.0);
+
+        // 2. Scalar BPM only (no TrackTimingProfile) NEVER promotes to verified beatmix
+        let p_b = write_dummy_audio_file(&temp_dir, "b.mp3");
+        let sub_scalar_b = make_cached_submission(&room.room_id, "s_scalar_b", None, Some(128.0), 1, Some(p_b.clone()));
+        let plan_scalar = build_pairwise_plan_from_engine(&room, &sub_scalar_a, &sub_scalar_b, &state.db, now);
+        assert_eq!(plan_scalar.status, "fallback_required");
+        assert!(!plan_scalar.beatmix_ready);
+        assert!(plan_scalar.fallback_ready);
+        assert!(plan_scalar.transition_executable);
+        assert!(!plan_scalar.is_safe_beatmix);
+        assert!(!plan_scalar.downbeat_aligned);
+        assert!(plan_scalar.beatgrid_confidence <= 0.45);
+
+        // 3. Real TrackTimingProfiles with compatible BPM (126 -> 128) => verified beatmix
+        insert_catalogue_profile(&state.db, "song_bm_1", 126.0, 0.92);
+        insert_catalogue_profile(&state.db, "song_bm_2", 128.0, 0.91);
+        let sub_bm_1 = make_cached_submission(&room.room_id, "s_bm_1", Some("song_bm_1"), Some(126.0), 0, Some(p_a.clone()));
+        let sub_bm_2 = make_cached_submission(&room.room_id, "s_bm_2", Some("song_bm_2"), Some(128.0), 1, Some(p_b.clone()));
+        let plan_verified = build_pairwise_plan_from_engine(&room, &sub_bm_1, &sub_bm_2, &state.db, now);
+        assert_eq!(plan_verified.status, "verified");
+        assert!(plan_verified.beatmix_ready);
+        assert!(plan_verified.fallback_ready);
+        assert!(plan_verified.transition_executable);
+        assert!(plan_verified.is_safe_beatmix);
+
+        // 4. Disparate BPM (92 -> 136) even with profiles => fallback_required (beatmix_ready = false)
+        insert_catalogue_profile(&state.db, "song_disparate", 92.0, 0.92);
+        let sub_disp = make_cached_submission(&room.room_id, "s_disp", Some("song_disparate"), Some(92.0), 2, Some(p_a));
+        let plan_fallback = build_pairwise_plan_from_engine(&room, &sub_disp, &sub_bm_2, &state.db, now);
+        assert_eq!(plan_fallback.status, "fallback_required");
+        assert!(!plan_fallback.beatmix_ready);
+        assert!(plan_fallback.fallback_ready);
+        assert!(plan_fallback.transition_executable);
+        assert!(!plan_fallback.is_safe_beatmix);
+
+        // 5. DB persistence roundtrip for PairwiseTransitionPlanRecord & TransitionOutcomeRecord
+        state.db.save_pairwise_transition_plan(&plan_verified).expect("save plan");
+        let loaded = state
+            .db
+            .get_pairwise_transition_plan(&room.room_id, &sub_bm_1.id, &sub_bm_2.id)
+            .expect("query plan")
+            .expect("plan present");
+        assert_eq!(loaded.status, "verified");
+        assert!(loaded.beatmix_ready);
+        assert!(loaded.fallback_ready);
+        assert!(loaded.transition_executable);
+
+        let outcome = TransitionOutcomeRecord {
+            id: "tx_stage1_1".to_string(),
+            room_id: room.room_id.clone(),
+            from_submission_id: sub_bm_1.id.clone(),
+            to_submission_id: sub_bm_2.id.clone(),
+            planned_technique: plan_verified.primary_technique.clone(),
+            actual_technique: plan_verified.primary_technique.clone(),
+            planned_duration_sec: 16.0,
+            actual_duration_sec: 16.0,
+            beat_alignment_maintained: true,
+            vocal_phrase_cut: false,
+            interrupted: false,
+            interruption_reason: None,
+            host_skipped: false,
+            error_detail: None,
+            confidence: 0.9,
+            feedback_score: 1.0,
+            status: "executed".to_string(),
+            planned_execution_sec: Some(150.0),
+            actual_execution_sec: Some(150.02),
+            timing_deviation_ms: Some(20.0),
+            actual_listening_sec: Some(152.0),
+            actual_hook_exposure_sec: Some(18.0),
+            min_listening_sec: 12.0,
+            min_hook_exposure_sec: 12.0,
+            target_window_sec: 135.0,
+            max_exposure_sec: 180.0,
+            selected_exit_reason: "outro_after_hook_and_target".to_string(),
+            max_exposure_enforced: false,
+            hook_verified: true,
+            beatmix_or_fallback: "beatmix".to_string(),
+            created_at: now,
+        };
+        state.db.record_transition_outcome(&outcome).expect("save outcome");
+        let outcomes = state.db.get_recent_transition_outcomes(&room.room_id, 5).expect("load outcomes");
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].status, "executed");
+        assert_eq!(outcomes[0].timing_deviation_ms, Some(20.0));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn readiness_removes_inflation_and_distinguishes_beatmix_vs_fallback() {
+        let (state, temp_dir) = make_test_state();
+        let room = seed_test_room(&state.db, "room_stage1_readiness");
+        let now = chrono::Utc::now().timestamp_millis();
+
+        insert_catalogue_profile(&state.db, "r_song_0", 128.0, 0.93);
+        insert_catalogue_profile(&state.db, "r_song_1", 128.0, 0.93);
+        insert_catalogue_profile(&state.db, "r_song_2", 129.0, 0.92);
+
+        let f0 = write_dummy_audio_file(&temp_dir, "r0.mp3");
+        let f1 = write_dummy_audio_file(&temp_dir, "r1.mp3");
+        let f2 = write_dummy_audio_file(&temp_dir, "r2.mp3");
+
+        let s0 = make_cached_submission(&room.room_id, "r_sub_0", Some("r_song_0"), Some(128.0), 0, Some(f0));
+        let s1 = make_cached_submission(&room.room_id, "r_sub_1", Some("r_song_1"), Some(128.0), 1, Some(f1));
+        let s2 = make_cached_submission(&room.room_id, "r_sub_2", Some("r_song_2"), Some(129.0), 2, Some(f2));
+        state.db.insert_local_room_submission(&s0).unwrap();
+        state.db.insert_local_room_submission(&s1).unwrap();
+        state.db.insert_local_room_submission(&s2).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 40000));
+
+        // Before ANY pairwise plans exist: MUST be 85% (not 92% or 100%) and NOT ready
+        let resp0 = rt
+            .block_on(get_room_readiness(
+                State(state.clone()),
+                Path(room.room_id.clone()),
+                ConnectInfo(addr),
+                HeaderMap::new(),
+            ))
+            .expect("readiness 0")
+            .0;
+        assert_eq!(resp0.real_progress_pct, 85);
+        assert!(!resp0.transition_plans_verified);
+        assert!(!resp0.beatmix_ready);
+        assert!(!resp0.fallback_ready);
+        assert!(!resp0.transition_executable);
+        assert!(!resp0.opening_set_ready);
+
+        // Save one fallback_required plan and one verified plan -> fallback_ready = true, beatmix_ready = false
+        let p01 = build_pairwise_plan_from_engine(&room, &s0, &s1, &state.db, now);
+        assert_eq!(p01.status, "verified");
+        let mut p12_fb = build_pairwise_plan_from_engine(&room, &s1, &s2, &state.db, now);
+        p12_fb.status = "fallback_required".to_string();
+        p12_fb.beatmix_ready = false;
+        p12_fb.fallback_ready = true;
+        p12_fb.transition_executable = true;
+        p12_fb.is_safe_beatmix = false;
+        state.db.save_pairwise_transition_plan(&p01).unwrap();
+        state.db.save_pairwise_transition_plan(&p12_fb).unwrap();
+
+        let resp1 = rt
+            .block_on(get_room_readiness(
+                State(state.clone()),
+                Path(room.room_id.clone()),
+                ConnectInfo(addr),
+                HeaderMap::new(),
+            ))
+            .expect("readiness 1")
+            .0;
+        assert_eq!(resp1.real_progress_pct, 100);
+        assert!(resp1.transition_plans_verified);
+        assert!(!resp1.beatmix_ready);
+        assert!(resp1.fallback_ready);
+        assert!(resp1.transition_executable);
+        assert!(resp1.opening_set_ready);
+
+        // Replace p12 with verified engine plan -> beatmix_ready becomes true
+        let p12_ok = build_pairwise_plan_from_engine(&room, &s1, &s2, &state.db, now + 1);
+        assert_eq!(p12_ok.status, "verified");
+        state.db.save_pairwise_transition_plan(&p12_ok).unwrap();
+
+        let resp2 = rt
+            .block_on(get_room_readiness(
+                State(state.clone()),
+                Path(room.room_id.clone()),
+                ConnectInfo(addr),
+                HeaderMap::new(),
+            ))
+            .expect("readiness 2")
+            .0;
+        assert!(resp2.beatmix_ready);
+        assert!(resp2.fallback_ready);
+        assert!(resp2.transition_executable);
+
+        // Stage 6 telemetry check: HostRoomDashboardResponse must expose separated
+        // track_analysis_diagnostics and recent_transition_outcomes truthfully.
+        let _ = state.db.record_transition_outcome(&TransitionOutcomeRecord {
+            id: "out_stage6_dash_test".to_string(),
+            room_id: room.room_id.clone(),
+            from_submission_id: s1.id.clone(),
+            to_submission_id: s2.id.clone(),
+            planned_technique: p12_ok.primary_technique.clone(),
+            actual_technique: p12_ok.primary_technique.clone(),
+            planned_duration_sec: p12_ok.primary_duration_sec,
+            actual_duration_sec: p12_ok.primary_duration_sec,
+            beat_alignment_maintained: true,
+            vocal_phrase_cut: false,
+            interrupted: false,
+            interruption_reason: None,
+            host_skipped: false,
+            error_detail: None,
+            confidence: p12_ok.confidence,
+            feedback_score: 0.9,
+            status: "executed".to_string(),
+            planned_execution_sec: Some(p12_ok.scheduled_execution_sec),
+            actual_execution_sec: Some(p12_ok.scheduled_execution_sec + 0.015),
+            timing_deviation_ms: Some(15.0),
+            actual_listening_sec: Some(128.0),
+            actual_hook_exposure_sec: Some(14.5),
+            min_listening_sec: p12_ok.min_listening_sec,
+            min_hook_exposure_sec: p12_ok.min_hook_exposure_sec,
+            target_window_sec: p12_ok.target_window_sec,
+            max_exposure_sec: p12_ok.max_exposure_sec,
+            selected_exit_reason: p12_ok.selected_exit_reason.clone(),
+            max_exposure_enforced: false,
+            hook_verified: p12_ok.hook_verified,
+            beatmix_or_fallback: "beatmix".to_string(),
+            created_at: now + 100,
+        });
+
+        let mut dash_headers = HeaderMap::new();
+        dash_headers.insert(
+            "X-Host-Token",
+            "testhosthash".parse().expect("valid header token"),
+        );
+        let dash = rt
+            .block_on(get_host_room_dashboard(
+                State(state.clone()),
+                Path(room.room_id.clone()),
+                ConnectInfo(addr),
+                dash_headers,
+            ))
+            .expect("dashboard")
+            .0;
+        assert_eq!(dash.recent_transition_outcomes.len(), 1);
+        assert_eq!(dash.recent_transition_outcomes[0].status, "executed");
+        assert_eq!(dash.recent_transition_outcomes[0].timing_deviation_ms, Some(15.0));
+        assert_eq!(dash.recent_transition_outcomes[0].beatmix_or_fallback, "beatmix");
+        assert!(dash.track_analysis_diagnostics.len() >= 2);
+        let diag1 = dash
+            .track_analysis_diagnostics
+            .iter()
+            .find(|d| d.submission_id == s1.id)
+            .expect("diag s1");
+        assert_eq!(diag1.beatgrid_validation_tier, "predicted");
+        assert!(diag1.beatgrid_confidence >= 0.8);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

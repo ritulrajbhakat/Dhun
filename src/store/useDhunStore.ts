@@ -9,10 +9,14 @@ import {
   LocalRoomSubmission,
   LocalTempCacheStats,
   MoodProfile,
+  PairwiseTransitionPlanRecord,
+  TransitionOutcomeRecord,
+  TrackAnalysisDiagnostic,
   PlayableCandidatePointer,
   RollingQueueSnapshot,
   RoomReadinessResponse,
   SyncStatusOverview,
+  TransitionLifecycleOutcome,
   UnifiedSongSubmissionResponse,
 } from '../types';
 import { CURATED_MOODS } from '../api/ipc';
@@ -100,6 +104,10 @@ interface DhunState {
   pendingIntakeJobs: number;
   techniqueLog: DjTechniqueExecutionRecord[];
   nextPlayableCandidate: PlayableCandidatePointer | null;
+  authoritativePlan: PairwiseTransitionPlanRecord | null;
+  activeAdjacentPlans: PairwiseTransitionPlanRecord[];
+  recentTransitionOutcomes: TransitionOutcomeRecord[];
+  trackAnalysisDiagnostics: TrackAnalysisDiagnostic[];
   transitionStyle: TransitionStyle;
   cacheStats: LocalTempCacheStats;
   syncOverview: SyncStatusOverview;
@@ -153,6 +161,10 @@ interface DhunState {
   setMasterVolume: (vol: number) => void;
   emergencyFade: () => void;
   resumePlaybackFromGesture: () => Promise<void>;
+  pauseDeckPlayback: (deckId: number) => void;
+  resumeDeckPlayback: (deckId: number) => void;
+  seekDeckPlayback: (deckId: number, positionSec: number) => void;
+  skipCurrentDeck: (deckId: number) => void;
 }
 
 const defaultDeck = (): DeckControlState => ({
@@ -205,7 +217,20 @@ export const useDhunStore = create<DhunState>((set, get) => {
     const { activeRoom } = get();
     if (!activeRoom || evt.room_id !== activeRoom.room_id) return;
     if (evt.event_type === 'dj.rolling_queue_updated' && evt.payload) {
-      set({ rollingQueue: evt.payload as RollingQueueSnapshot });
+      const rq = evt.payload as RollingQueueSnapshot;
+      const roomNow = get().activeRoom;
+      const adjacentPlans = rq.adjacent_plans || [];
+      webAudioEngine.syncAuthoritativeContext({
+        queueRevision: rq.queue_revision ?? roomNow?.queue_revision ?? 1,
+        djLevel: roomNow?.dj_level ?? get().selectedDjLevel,
+        moodId: roomNow?.primary_mood_id ?? get().selectedMoodId,
+        activePlans: adjacentPlans,
+      });
+      set({
+        rollingQueue: rq,
+        activeAdjacentPlans: adjacentPlans,
+        authoritativePlan: adjacentPlans[0] ?? null,
+      });
       void get().refreshRoomDashboard();
       return;
     }
@@ -251,6 +276,30 @@ export const useDhunStore = create<DhunState>((set, get) => {
     onTransitionPlanned: (plan) => {
       const { activeRoom } = get();
       if (!activeRoom) return;
+      // Authoritative backend plans are already persisted in SQLite by Rust; do not overwrite them
+      // from Web Audio. Only record non-authoritative emergency fallback plans.
+      if (plan.authoritative) {
+        return;
+      }
+      const beatgridConf = plan.beatgrid_confidence ?? 0.0;
+      const downbeatConf = plan.downbeat_confidence ?? 0.0;
+      const offsetAligned = Math.abs(plan.beat_alignment_offset_sec ?? 1.0) < 0.05;
+      const beatmixSafe =
+        Boolean(plan.meter_compatible) &&
+        plan.bpm_relationship !== 'no_beatmatch' &&
+        beatgridConf >= 0.65 &&
+        (plan.confidence ?? 0.0) >= 0.6;
+      const validCues =
+        Number.isFinite(plan.outgoing_mix_out_sec) &&
+        Number.isFinite(plan.incoming_mix_in_sec) &&
+        plan.duration_sec > 0;
+      const status =
+        plan.status === 'rejected' || !validCues
+          ? 'failed'
+          : beatmixSafe
+            ? 'verified'
+            : 'fallback_required';
+
       void localHelperClient
         .savePairwiseTransitionPlan(activeRoom.room_id, {
           id: `plan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -263,21 +312,25 @@ export const useDhunStore = create<DhunState>((set, get) => {
           primary_duration_sec: plan.duration_sec,
           alternative_techniques_json: JSON.stringify(plan.rejected_alternatives || []),
           tempo_compatibility: 1.0 - Math.min(1.0, Math.abs(plan.tempo_adjustment_pct) / 100.0),
-          beatgrid_confidence: plan.beatgrid_confidence ?? 0.9,
-          downbeat_aligned: (plan.downbeat_confidence ?? 0.8) > 0.6,
-          beat_phase_aligned: Math.abs(plan.beat_alignment_offset_sec ?? 0.0) < 0.05,
-          transient_aligned: true,
-          phrase_compatible: plan.meter_compatible,
+          beatgrid_confidence: beatgridConf,
+          downbeat_aligned: downbeatConf >= 0.65 && plan.bpm_relationship !== 'no_beatmatch',
+          beat_phase_aligned: offsetAligned && plan.bpm_relationship !== 'no_beatmatch',
+          transient_aligned: downbeatConf >= 0.7 && offsetAligned && beatgridConf >= 0.7,
+          phrase_compatible: Boolean(plan.meter_compatible),
           vocal_overlap_safe: plan.vocal_overlap_policy !== 'prohibit',
           energy_progression: plan.energy_progression || 'stable',
-          confidence: plan.confidence ?? 0.9,
-          is_safe_beatmix: plan.meter_compatible && plan.beatgrid_confidence >= 0.7,
+          confidence: plan.confidence ?? 0.0,
+          is_safe_beatmix: beatmixSafe,
           fallback_technique: 'safe_quick_cut',
+          status,
+          beatmix_ready: status === 'verified',
+          fallback_ready: status === 'verified' || status === 'fallback_required',
+          transition_executable: status === 'verified' || status === 'fallback_required',
           created_at: Date.now(),
         })
         .catch(() => { });
     },
-    onTransitionStarted: (fromDeckId, fromSubId, toDeckId, toSubId, execution) => {
+    onTransitionStarted: (_fromDeckId, _fromSubId, toDeckId, toSubId, execution) => {
       const { activeRoom } = get();
       set({
         autoDjPlaybackState: 'transitioning',
@@ -292,28 +345,58 @@ export const useDhunStore = create<DhunState>((set, get) => {
           })
           .then(() => get().refreshRoomDashboard())
           .catch(() => { });
-
-        // Record pairwise transition plan outcome feedback
-        void localHelperClient.recordTransitionOutcome(activeRoom.room_id, {
-          id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          room_id: activeRoom.room_id,
-          from_submission_id: fromSubId,
-          to_submission_id: toSubId,
-          planned_technique: execution.techniqueId,
-          actual_technique: execution.techniqueId,
-          planned_duration_sec: execution.durationSec,
-          actual_duration_sec: execution.durationSec,
-          beat_alignment_maintained: true,
-          vocal_phrase_cut: false,
-          interrupted: false,
-          interruption_reason: null,
-          host_skipped: false,
-          error_detail: null,
-          confidence: 0.95,
-          feedback_score: 1.0,
-          created_at: Date.now(),
-        }).catch(() => { });
       }
+    },
+    onTransitionOutcome: (outcome: TransitionLifecycleOutcome) => {
+      const { activeRoom } = get();
+      if (!activeRoom) return;
+      void localHelperClient
+        .recordTransitionOutcome(activeRoom.room_id, {
+          id: `tx_${outcome.status}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          room_id: activeRoom.room_id,
+          from_submission_id: outcome.from_submission_id,
+          to_submission_id: outcome.to_submission_id,
+          planned_technique: outcome.planned_technique,
+          actual_technique: outcome.actual_technique,
+          planned_duration_sec: outcome.planned_duration_sec,
+          actual_duration_sec: outcome.actual_duration_sec,
+          planned_execution_sec: outcome.planned_execution_sec,
+          actual_execution_sec: outcome.actual_execution_sec,
+          timing_deviation_ms: outcome.timing_deviation_ms,
+          actual_listening_sec: outcome.actual_listening_sec ?? null,
+          actual_hook_exposure_sec: outcome.actual_hook_exposure_sec ?? null,
+          min_listening_sec: outcome.min_listening_sec ?? 12.0,
+          min_hook_exposure_sec: outcome.min_hook_exposure_sec ?? 12.0,
+          target_window_sec: outcome.target_window_sec ?? 135.0,
+          max_exposure_sec: outcome.max_exposure_sec ?? 180.0,
+          selected_exit_reason: outcome.selected_exit_reason ?? '',
+          max_exposure_enforced: Boolean(outcome.max_exposure_enforced),
+          hook_verified: Boolean(outcome.hook_verified),
+          beatmix_or_fallback: outcome.beatmix_or_fallback ?? 'fallback',
+          beat_alignment_maintained: outcome.beat_alignment_maintained,
+          vocal_phrase_cut: outcome.vocal_phrase_cut,
+          interrupted: outcome.interrupted,
+          interruption_reason: outcome.interruption_reason,
+          host_skipped: outcome.host_skipped,
+          error_detail: outcome.error_detail,
+          confidence: outcome.confidence,
+          feedback_score: outcome.feedback_score,
+          status: outcome.status,
+          created_at: Date.now(),
+        })
+        .catch(() => { });
+    },
+    onTransitionRecoveryNeeded: () => {
+      const { activeRoom } = get();
+      if (!activeRoom || activeRoom.status !== 'live') return;
+      void get()
+        .refreshRoomDashboard()
+        .then(() => {
+          if (get().activeRoom?.status === 'live') {
+            void get().driveAutoDjLoop();
+          }
+        })
+        .catch(() => { });
     },
     onTrackEnded: (deckId, finishedSubId, listeningSeconds, hookExposureSec) => {
       const { activeRoom } = get();
@@ -399,6 +482,10 @@ export const useDhunStore = create<DhunState>((set, get) => {
     pendingIntakeJobs: 0,
     techniqueLog: [],
     nextPlayableCandidate: null,
+    authoritativePlan: null,
+    activeAdjacentPlans: [],
+    recentTransitionOutcomes: [],
+    trackAnalysisDiagnostics: [],
     transitionStyle: 'timed_bass_swap',
     cacheStats: { track_count: 0, max_tracks: 15, total_bytes: 0, locked_tracks: 0 },
     syncOverview: { pending_count: 0, in_flight_count: 0, synced_count: 0, failed_count: 0 },
@@ -525,9 +612,23 @@ export const useDhunStore = create<DhunState>((set, get) => {
           localHelperClient.getRollingQueue(activeRoom.room_id).catch(() => null),
         ]);
         const style = (dash.transition_style as TransitionStyle) || 'timed_bass_swap';
+        const activePlans =
+          dash.active_adjacent_plans && dash.active_adjacent_plans.length > 0
+            ? dash.active_adjacent_plans
+            : (rq?.adjacent_plans ?? []);
+        const authPlan = dash.authoritative_plan ?? activePlans[0] ?? null;
         webAudioEngine.setDjLevel(dash.room.dj_level);
         webAudioEngine.setMoodId(dash.room.primary_mood_id);
         webAudioEngine.setTransitionStyle(style);
+        webAudioEngine.syncAuthoritativeContext({
+          queueRevision: dash.room.queue_revision ?? rq?.queue_revision ?? 1,
+          djLevel: dash.room.dj_level,
+          moodId: dash.room.primary_mood_id,
+          activePlans,
+        });
+        if (authPlan) {
+          webAudioEngine.setAuthoritativeBackendPlan(authPlan);
+        }
         set({
           activeRoom: dash.room,
           djLevelName: dash.dj_level_name,
@@ -540,6 +641,10 @@ export const useDhunStore = create<DhunState>((set, get) => {
           recommendations: dash.recommendations || [],
           pendingIntakeJobs: dash.pending_intake_jobs ?? 0,
           nextPlayableCandidate: dash.next_playable_candidate,
+          authoritativePlan: authPlan,
+          activeAdjacentPlans: activePlans,
+          recentTransitionOutcomes: dash.recent_transition_outcomes || [],
+          trackAnalysisDiagnostics: dash.track_analysis_diagnostics || [],
           transitionStyle: style,
           cacheStats: dash.cache_stats,
           syncOverview: dash.sync_overview,
@@ -769,6 +874,10 @@ export const useDhunStore = create<DhunState>((set, get) => {
         qrSvg: null,
         wsConnected: false,
         nextPlayableCandidate: null,
+      authoritativePlan: null,
+      activeAdjacentPlans: [],
+      recentTransitionOutcomes: [],
+      trackAnalysisDiagnostics: [],
         autoDjPlaybackState: 'standby',
         autoDjStatusNote: null,
         deckSnapshots: webAudioEngine.getDeckSnapshots(),
@@ -794,6 +903,10 @@ export const useDhunStore = create<DhunState>((set, get) => {
         lanNotice: null,
         submissions: [],
         nextPlayableCandidate: null,
+      authoritativePlan: null,
+      activeAdjacentPlans: [],
+      recentTransitionOutcomes: [],
+      trackAnalysisDiagnostics: [],
         autoDjPlaybackState: 'standby',
         autoDjStatusNote: null,
         wsConnected: false,
@@ -905,6 +1018,13 @@ export const useDhunStore = create<DhunState>((set, get) => {
             }
           }
         }
+        webAudioEngine.syncAuthoritativeContext({
+          queueRevision: activeRoom.queue_revision ?? get().rollingQueue?.queue_revision ?? 1,
+          djLevel: activeRoom.dj_level,
+          moodId: activeRoom.primary_mood_id,
+          activePlans: get().activeAdjacentPlans,
+        });
+        webAudioEngine.schedulePlannedTransition(playingDeck.deckId, preparedDeck.deckId);
         set({ autoDjPlaybackState: 'playing' });
         return;
       }
@@ -1013,6 +1133,8 @@ export const useDhunStore = create<DhunState>((set, get) => {
           genreTags: candidate.genre_tags,
           sections: candidate.sections,
           timingProfile: candidate.timing_profile ?? null,
+          audioFingerprint: candidate.audio_fingerprint ?? undefined,
+          analysisVersion: candidate.analysis_version ?? undefined,
         });
 
         if (!ok) {
@@ -1045,8 +1167,14 @@ export const useDhunStore = create<DhunState>((set, get) => {
             void get().driveAutoDjLoop();
           }
         } else {
-          // Track preloaded onto idle deck: immediately plan musical transition ahead of time!
+          // Track preloaded onto idle deck: bind latest authoritative backend context and schedule transition!
           if (playingDeck) {
+            webAudioEngine.syncAuthoritativeContext({
+              queueRevision: activeRoom.queue_revision ?? get().rollingQueue?.queue_revision ?? 1,
+              djLevel: activeRoom.dj_level,
+              moodId: activeRoom.primary_mood_id,
+              activePlans: get().activeAdjacentPlans,
+            });
             webAudioEngine.schedulePlannedTransition(playingDeck.deckId, idleDeckId);
           }
           await localHelperClient.recordPlaybackEvent(activeRoom.room_id, {
@@ -1100,6 +1228,10 @@ export const useDhunStore = create<DhunState>((set, get) => {
         });
         set({ activeRoom: updated });
         await get().evaluateDjPool().catch(() => { });
+        await get().refreshRoomDashboard().catch(() => { });
+        if (get().activeRoom?.status === 'live') {
+          void get().driveAutoDjLoop();
+        }
       }
     },
 
@@ -1118,6 +1250,10 @@ export const useDhunStore = create<DhunState>((set, get) => {
         });
         set({ activeRoom: updated });
         await get().evaluateDjPool().catch(() => { });
+        await get().refreshRoomDashboard().catch(() => { });
+        if (get().activeRoom?.status === 'live') {
+          void get().driveAutoDjLoop();
+        }
       }
     },
 
@@ -1171,6 +1307,35 @@ export const useDhunStore = create<DhunState>((set, get) => {
       webAudioEngine.emergencyFade(300);
     },
 
+    pauseDeckPlayback: (deckId: number) => {
+      webAudioEngine.pauseDeck(deckId);
+      set({ deckSnapshots: webAudioEngine.getDeckSnapshots() });
+    },
+
+    resumeDeckPlayback: (deckId: number) => {
+      webAudioEngine.resumeDeck(deckId);
+      set({ deckSnapshots: webAudioEngine.getDeckSnapshots() });
+      if (get().activeRoom?.status === 'live') {
+        void get().driveAutoDjLoop();
+      }
+    },
+
+    seekDeckPlayback: (deckId: number, positionSec: number) => {
+      webAudioEngine.seekDeck(deckId, positionSec);
+      set({ deckSnapshots: webAudioEngine.getDeckSnapshots() });
+      if (get().activeRoom?.status === 'live') {
+        void get().driveAutoDjLoop();
+      }
+    },
+
+    skipCurrentDeck: (deckId: number) => {
+      webAudioEngine.skipDeck(deckId);
+      set({ deckSnapshots: webAudioEngine.getDeckSnapshots() });
+      if (get().activeRoom?.status === 'live') {
+        void get().driveAutoDjLoop();
+      }
+    },
+
     resumePlaybackFromGesture: async () => {
       const running = await webAudioEngine.resumeFromGesture();
       set({ audioContextState: webAudioEngine.getAudioContextState() });
@@ -1196,7 +1361,7 @@ export const useDhunStore = create<DhunState>((set, get) => {
               event: 'playing',
               deck_id: prepared.deckId,
             })
-            .catch(() => {});
+            .catch(() => { });
           void get().driveAutoDjLoop();
           return;
         }

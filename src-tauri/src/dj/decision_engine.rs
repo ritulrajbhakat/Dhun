@@ -101,6 +101,118 @@ pub struct RejectedTechniqueAlternative {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExposureWindowPolicy {
+    pub min_listening_sec: f64,
+    pub min_hook_exposure_sec: f64,
+    pub target_window_sec: f64,
+    pub hard_max_exposure_sec: f64,
+}
+
+impl ExposureWindowPolicy {
+    pub fn for_track(duration_sec: f64, target_energy: f64) -> Self {
+        let safe_dur = duration_sec.max(4.0);
+        let e = target_energy.clamp(0.0, 1.0);
+        let min_listening_sec = if safe_dur < 24.0 {
+            (safe_dur * 0.45).clamp(4.0, 10.0)
+        } else if e >= 0.78 {
+            10.0
+        } else {
+            12.0
+        };
+        let min_hook_exposure_sec = if e >= 0.80 {
+            10.0
+        } else if e < 0.65 {
+            15.0
+        } else {
+            12.0
+        };
+        let target_window_sec = (150.0 - e * 30.0).clamp(120.0, 150.0);
+        Self {
+            min_listening_sec,
+            min_hook_exposure_sec,
+            target_window_sec,
+            hard_max_exposure_sec: 180.0,
+        }
+    }
+}
+
+pub fn extract_verified_hook_windows(
+    sections: &[PhraseMarker],
+    timing_profile: Option<&TrackTimingProfile>,
+    duration_sec: f64,
+) -> Vec<(f64, f64)> {
+    let safe_dur = duration_sec.max(0.0);
+    let mut raw: Vec<(f64, f64)> = Vec::new();
+    if let Some(tp) = timing_profile {
+        for cand in &tp.hook_candidates {
+            let aligned_ok = cand.is_aligned_hook
+                || matches!(cand.alignment_status, crate::db::models::TimelineAlignmentStatus::Verified);
+            if !aligned_ok
+                || !(cand.is_musical_hook || cand.is_audience_popular)
+                || cand.combined_hook_score < 0.55
+            {
+                continue;
+            }
+            let st_ms = if cand.audio_start_ms > 0 { cand.audio_start_ms } else { cand.entry_cue_ms };
+            let en_ms = if cand.audio_end_ms > 0 { cand.audio_end_ms } else { cand.exit_cue_ms };
+            let st = (st_ms as f64 / 1000.0).max(0.0);
+            let en = (en_ms as f64 / 1000.0).min(safe_dur);
+            if en > st + 2.5 {
+                raw.push((st, en));
+            }
+        }
+    }
+    for sec in sections {
+        if sec.confidence < 0.55 {
+            continue;
+        }
+        if matches!(sec.section_type.as_str(), "chorus" | "hook" | "drop" | "peak") {
+            let st = (sec.start_ms as f64 / 1000.0).max(0.0);
+            let en = (sec.end_ms as f64 / 1000.0).min(safe_dur);
+            if en > st + 2.5 {
+                raw.push((st, en));
+            }
+        }
+    }
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+    for (st, en) in raw {
+        if let Some(last) = merged.last_mut() {
+            if st <= last.1 + 0.1 {
+                if en > last.1 {
+                    last.1 = en;
+                }
+                continue;
+            }
+        }
+        merged.push((st, en));
+    }
+    merged
+}
+
+pub fn cumulative_hook_exposure_sec(
+    verified_hooks: &[(f64, f64)],
+    from_sec: f64,
+    to_sec: f64,
+) -> f64 {
+    if to_sec <= from_sec {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for &(hs, he) in verified_hooks {
+        let lo = hs.max(from_sec);
+        let hi = he.min(to_sec);
+        if hi > lo {
+            total += hi - lo;
+        }
+    }
+    total
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackTransitionInput {
     pub track_id: String,
     pub deck_id: usize,
@@ -126,6 +238,12 @@ pub struct TrackTransitionInput {
     pub predicted_energy_direction: Option<String>,
     #[serde(default)]
     pub vocal_style: Option<String>,
+    #[serde(default)]
+    pub cue_in_sec: Option<f64>,
+    #[serde(default)]
+    pub max_exposure_sec: Option<f64>,
+    #[serde(default)]
+    pub exposure_policy: Option<ExposureWindowPolicy>,
 }
 
 impl Default for TrackTransitionInput {
@@ -149,6 +267,9 @@ impl Default for TrackTransitionInput {
             is_percussion_heavy: false,
             predicted_energy_direction: None,
             vocal_style: None,
+            cue_in_sec: None,
+            max_exposure_sec: None,
+            exposure_policy: None,
         }
     }
 }
@@ -218,6 +339,38 @@ pub struct TransitionDecisionPlan {
     pub reasons: Vec<String>,
     pub rejected_alternatives: Vec<RejectedTechniqueAlternative>,
     pub rejection_reason: Option<String>,
+    #[serde(default)]
+    pub outgoing_cue_in_sec: f64,
+    #[serde(default = "default_min_listening_val")]
+    pub min_listening_sec: f64,
+    #[serde(default = "default_min_hook_val")]
+    pub min_hook_exposure_sec: f64,
+    #[serde(default = "default_target_window_val")]
+    pub target_window_sec: f64,
+    #[serde(default = "default_max_exposure_val")]
+    pub max_exposure_sec: f64,
+    #[serde(default)]
+    pub hook_verified: bool,
+    #[serde(default)]
+    pub selected_exit_reason: String,
+    #[serde(default)]
+    pub max_exposure_enforced: bool,
+}
+
+fn default_min_listening_val() -> f64 {
+    12.0
+}
+
+fn default_min_hook_val() -> f64 {
+    12.0
+}
+
+fn default_target_window_val() -> f64 {
+    135.0
+}
+
+fn default_max_exposure_val() -> f64 {
+    180.0
 }
 
 fn default_musical_purpose() -> String {
@@ -573,7 +726,7 @@ pub fn plan_dj_transition(
     party: &PartyDecisionContext,
 ) -> TransitionDecisionPlan {
     let remaining_sec = (outgoing.duration_sec - outgoing.current_pos_sec).max(0.0);
-    let mut reasons = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
     let mut rejected_alternatives = Vec::new();
 
     // 1. Meter & separate, honest confidence evaluations
@@ -697,7 +850,50 @@ pub fn plan_dj_transition(
             reasons: vec!["Insufficient remaining playback time (< 1.2s) for a musical transition.".to_string()],
             rejected_alternatives: vec![],
             rejection_reason: Some("Insufficient remaining playback time (< 1.2s).".to_string()),
+            outgoing_cue_in_sec: outgoing.cue_in_sec.unwrap_or(0.0),
+            min_listening_sec: 12.0,
+            min_hook_exposure_sec: 12.0,
+            target_window_sec: 135.0,
+            max_exposure_sec: outgoing.max_exposure_sec.unwrap_or(180.0).min(180.0),
+            hook_verified: false,
+            selected_exit_reason: "insufficient_runway_fallback".to_string(),
+            max_exposure_enforced: false,
         };
+    }
+
+    let mut policy = outgoing
+        .exposure_policy
+        .clone()
+        .unwrap_or_else(|| ExposureWindowPolicy::for_track(outgoing.duration_sec, party.target_energy));
+    if let Some(explicit_max) = outgoing.max_exposure_sec {
+        policy.hard_max_exposure_sec = explicit_max.clamp(16.0, 180.0);
+    } else {
+        policy.hard_max_exposure_sec = policy.hard_max_exposure_sec.clamp(16.0, 180.0);
+    }
+
+    let out_cue_in_sec = outgoing
+        .cue_in_sec
+        .unwrap_or(0.0)
+        .max(0.0)
+        .min((outgoing.duration_sec - 4.0).max(0.0));
+    let min_earliest_exit = ((outgoing.current_pos_sec.max(out_cue_in_sec)) + policy.min_listening_sec)
+        .min((outgoing.duration_sec - 2.0).max(outgoing.current_pos_sec));
+    let hard_max_exit = outgoing
+        .duration_sec
+        .min(out_cue_in_sec + policy.hard_max_exposure_sec)
+        .max(min_earliest_exit);
+    let soft_target_exit = hard_max_exit.min(out_cue_in_sec + policy.target_window_sec);
+
+    let verified_hooks = extract_verified_hook_windows(
+        &outgoing.sections,
+        outgoing.timing_profile.as_ref(),
+        outgoing.duration_sec,
+    );
+    let hook_verified = verified_hooks
+        .iter()
+        .any(|&(s, e)| e > out_cue_in_sec + 1.0 && s < hard_max_exit - 1.0);
+    if !hook_verified {
+        reasons.push("No high-confidence verified hook markers; using safe musical phrase structure without stalling.".to_string());
     }
 
     let mood_rhythm = classify_mood_rhythm(&party.mood_id, &outgoing.genre_tags, &incoming.genre_tags);
@@ -710,11 +906,15 @@ pub fn plan_dj_transition(
                 .any(|ig| og.eq_ignore_ascii_case(ig))
         });
 
-    // 2. Intelligent Mix-Out & Mix-In Section Pairing (Section 4)
+    // 2. Intelligent Mix-Out & Mix-In Section Pairing with Independent Exposure Enforcement
     let upcoming_out_sections: Vec<&PhraseMarker> = outgoing
         .sections
         .iter()
-        .filter(|s| (s.end_ms as f64 / 1000.0) > outgoing.current_pos_sec + 2.0)
+        .filter(|s| {
+            let st_sec = s.start_ms as f64 / 1000.0;
+            let en_sec = s.end_ms as f64 / 1000.0;
+            en_sec > min_earliest_exit + 0.5 && st_sec < hard_max_exit
+        })
         .collect();
 
     // Check if outgoing track is currently inside a build-up right before a drop/peak payoff!
@@ -727,27 +927,31 @@ pub fn plan_dj_transition(
         .map(|s| s.section_type == "build" && s.confidence >= 0.55)
         .unwrap_or(false);
 
-    // Choose best outgoing exit phrase boundary (never cutting mid-build or mid-hook prematurely!)
+    // Choose best outgoing exit phrase boundary inside [min_earliest_exit, hard_max_exit]
+    let mut found_phrase_exit = false;
     let (out_mix_out_sec, out_section_type, out_vocal_act, out_energy) = if !upcoming_out_sections.is_empty() {
         let mut best_sec: Option<(&PhraseMarker, f64, f64)> = None;
         for (idx, sec) in upcoming_out_sections.iter().enumerate() {
-            let st_sec = (sec.start_ms as f64 / 1000.0).max(outgoing.current_pos_sec + 1.0);
-            let en_sec = (sec.end_ms as f64 / 1000.0).min(outgoing.duration_sec);
+            let st_sec = (sec.start_ms as f64 / 1000.0).max(min_earliest_exit);
+            let en_sec = (sec.end_ms as f64 / 1000.0).min(hard_max_exit);
+            if st_sec > hard_max_exit {
+                continue;
+            }
             let sec_type = sec.section_type.as_str();
 
-            // Do not cut a build-up right before its drop!
+            // Do not cut a build-up right before its drop unless forced by hard maximum cap!
             if sec_type == "build" {
                 let has_following_drop = upcoming_out_sections
                     .get(idx + 1)
                     .map(|n| n.section_type == "drop" || n.section_type == "peak" || n.section_type == "chorus")
                     .unwrap_or(false);
-                if has_following_drop {
+                if has_following_drop && en_sec < hard_max_exit - 4.0 {
                     continue;
                 }
             }
 
             let mut sc = 0.0f64;
-            let exit_point = match sec_type {
+            let raw_exit_point = match sec_type {
                 "outro" => {
                     sc += 5.0;
                     st_sec
@@ -761,27 +965,47 @@ pub fn plan_dj_transition(
                     st_sec
                 }
                 "chorus" | "peak" => {
-                    // Wait until END of chorus/hook so memorable hook plays completely!
+                    // Wait until END of chorus/hook so memorable hook plays cleanly!
                     sc += 3.4;
                     (en_sec - 8.0).max(st_sec)
                 }
                 "drop" => {
-                    // Never immediately fade out a fresh drop — wait for end of drop phrase
                     sc += 2.6;
                     (en_sec - 4.0).max(st_sec)
                 }
                 "verse" => {
                     sc += 2.2;
-                    en_sec.min(outgoing.duration_sec - 4.0).max(st_sec)
+                    en_sec.min(hard_max_exit - 2.0).max(st_sec)
                 }
                 _ => {
                     sc += 1.5;
                     st_sec
                 }
             };
+            let exit_point = raw_exit_point.clamp(min_earliest_exit, hard_max_exit);
 
-            // Avoid picking an exit point that has too little runway left
-            if outgoing.duration_sec - exit_point < 2.0 {
+            // Policy 2: Reward exit boundaries AFTER meaningful verified hook exposure (>= 10-15s)
+            if hook_verified {
+                let hook_sec_reached = cumulative_hook_exposure_sec(&verified_hooks, out_cue_in_sec, exit_point);
+                if hook_sec_reached >= policy.min_hook_exposure_sec {
+                    sc += 4.5;
+                } else {
+                    sc -= 6.0;
+                }
+            }
+
+            // Policy 3: Soft performance target (120-150s) guides selection without forcing cuts
+            let span_from_cue = exit_point - out_cue_in_sec;
+            if span_from_cue >= policy.target_window_sec * 0.85 {
+                sc += 2.2;
+            } else if outgoing.duration_sec > policy.target_window_sec + 15.0
+                && exit_point < soft_target_exit - 30.0
+            {
+                sc -= 1.8;
+            }
+
+            // Avoid picking an exit point that leaves too little runway
+            if (outgoing.duration_sec - exit_point) < 2.0 && outgoing.duration_sec <= hard_max_exit + 0.5 {
                 sc -= 2.5;
             }
             if sec.vocal_activity < 0.40 {
@@ -793,16 +1017,17 @@ pub fn plan_dj_transition(
         }
 
         if let Some((sec, exit_pt, _)) = best_sec {
+            found_phrase_exit = true;
             if protecting_buildup_payoff {
                 reasons.push("Protected active build-up so its drop/payoff completes before mix-out.".to_string());
             }
             (exit_pt, sec.section_type.clone(), sec.vocal_activity, sec.energy_level)
         } else {
-            let safe_out = (outgoing.duration_sec - 8.0).max(outgoing.current_pos_sec + 1.0);
+            let safe_out = (hard_max_exit - 4.0).max(min_earliest_exit).min(hard_max_exit);
             (safe_out, "phrase".to_string(), 0.45, outgoing.overall_energy.unwrap_or(0.7))
         }
     } else {
-        let safe_out = (outgoing.duration_sec - 8.0).max(outgoing.current_pos_sec + 1.0);
+        let safe_out = (hard_max_exit - 4.0).max(min_earliest_exit).min(hard_max_exit);
         (safe_out, "phrase".to_string(), 0.45, outgoing.overall_energy.unwrap_or(0.7))
     };
 
@@ -1287,11 +1512,15 @@ pub fn plan_dj_transition(
     };
     let duration_sec = audio_crossfade_sec; // For backwards-compatible audio execution
 
-    // Snap scheduled execution time to nearest outgoing beatgrid downbeat when confident
+    // Snap scheduled execution time to nearest outgoing beatgrid downbeat strictly <= hard_max_exit
+    let max_allowed_exec = hard_max_exit
+        .min((outgoing.duration_sec - duration_sec).max(outgoing.current_pos_sec))
+        .max(min_earliest_exit);
     let mut scheduled_execution_sec = out_mix_out_sec
-        .max(outgoing.current_pos_sec)
-        .min((outgoing.duration_sec - duration_sec).max(outgoing.current_pos_sec));
+        .max(min_earliest_exit)
+        .min(max_allowed_exec);
     let mut beat_alignment_offset_sec = 0.0;
+    let mut snapped_downbeat_before_cap = false;
 
     if downbeat_confidence >= 0.50 || beatgrid_confidence >= 0.50 {
         if let Some(ref tp) = outgoing.timing_profile {
@@ -1300,7 +1529,10 @@ pub fn plan_dj_transition(
                 if let Some(&nearest_ms) = tp
                     .downbeat_timestamps_ms
                     .iter()
-                    .filter(|&&ms| (ms as f64 / 1000.0) >= outgoing.current_pos_sec)
+                    .filter(|&&ms| {
+                        let s = ms as f64 / 1000.0;
+                        s >= min_earliest_exit - 0.5 && s <= max_allowed_exec
+                    })
                     .min_by_key(|&&ms| (ms - target_ms).abs())
                 {
                     let snapped = nearest_ms as f64 / 1000.0;
@@ -1309,11 +1541,63 @@ pub fn plan_dj_transition(
                     {
                         beat_alignment_offset_sec = ((snapped - scheduled_execution_sec) * 1000.0).round() / 1000.0;
                         scheduled_execution_sec = snapped;
+                        snapped_downbeat_before_cap = true;
                     }
                 }
             }
         }
     }
+
+    let cap_truncated = outgoing.duration_sec > hard_max_exit + 4.0 && scheduled_execution_sec >= hard_max_exit - 8.0;
+    let mut selected_technique = selected_technique;
+    let mut duration_sec = duration_sec;
+    let mut audio_crossfade_sec = audio_crossfade_sec;
+    let mut duration_beats = duration_beats;
+    let mut duration_bars = duration_bars;
+    let mut bpm_relationship = bpm_decision.relationship;
+    let mut incoming_playback_rate = bpm_decision.incoming_playback_rate;
+    let mut outgoing_target_rate = bpm_decision.outgoing_target_rate;
+
+    // Requirement 5: If hard max approaches without a safe beatmix boundary inside cap, use safe fallback
+    let has_safe_beatmix_at_exit = bpm_relationship != BpmRelationship::NoBeatmatch
+        && meter_compatible
+        && beatgrid_confidence >= 0.65
+        && (snapped_downbeat_before_cap || found_phrase_exit);
+
+    let max_exposure_enforced = cap_truncated || scheduled_execution_sec >= hard_max_exit - 1.5;
+    let selected_exit_reason = if max_exposure_enforced && !has_safe_beatmix_at_exit {
+        selected_technique = "safe_quick_cut".to_string();
+        beat_alignment_offset_sec = 0.0;
+        audio_crossfade_sec = (beat_sec * 0.70).clamp(0.25, 0.50);
+        duration_sec = audio_crossfade_sec;
+        duration_beats = 4;
+        duration_bars = 1;
+        bpm_relationship = BpmRelationship::NoBeatmatch;
+        incoming_playback_rate = 1.0;
+        outgoing_target_rate = 1.0;
+        reasons.push(format!(
+            "Hard maximum exposure ({:.0}s) reached without safe beatmix boundary before cap — enforcing safe fallback cut.",
+            policy.hard_max_exposure_sec
+        ));
+        "hard_max_exposure_fallback".to_string()
+    } else if max_exposure_enforced {
+        reasons.push(format!(
+            "Enforced {:.0}s hard maximum exposure at aligned musical boundary ({:.2}s).",
+            policy.hard_max_exposure_sec, scheduled_execution_sec
+        ));
+        "hard_max_exposure_beatmix".to_string()
+    } else if hook_verified {
+        let hook_heard = cumulative_hook_exposure_sec(&verified_hooks, out_cue_in_sec, scheduled_execution_sec);
+        if (scheduled_execution_sec - out_cue_in_sec) >= policy.target_window_sec * 0.85
+            && hook_heard >= policy.min_hook_exposure_sec
+        {
+            "phrase_after_hook_and_target".to_string()
+        } else {
+            "phrase_after_verified_hook".to_string()
+        }
+    } else {
+        "phrase_window_no_verified_hook".to_string()
+    };
 
     // 7. EQ & Bass Handover Schedule tailored to vocal policy, timbre, harmonic compatibility, and technique
     let mut mid_carve: f64 = if vocal_clash || vocal_handover_type == "competing_lead_vocals" || vocal_handover_type == "rap_to_melodic" || outgoing.is_acoustic_ballad {
@@ -1436,6 +1720,7 @@ pub fn plan_dj_transition(
         (None, None)
     };
 
+    let is_no_beatmatch_final = bpm_relationship == BpmRelationship::NoBeatmatch;
     TransitionDecisionPlan {
         status: "planned".to_string(),
         outgoing_track_id: outgoing.track_id.clone(),
@@ -1451,11 +1736,11 @@ pub fn plan_dj_transition(
         current_bpm: out_local_bpm,
         incoming_bpm: in_local_bpm,
         target_bpm: bpm_decision.target_bpm,
-        bpm_relationship: bpm_decision.relationship,
-        tempo_adjustment_pct: bpm_decision.adjustment_pct,
-        tempo_direction: bpm_decision.direction,
-        incoming_playback_rate: bpm_decision.incoming_playback_rate,
-        outgoing_target_rate: bpm_decision.outgoing_target_rate,
+        bpm_relationship,
+        tempo_adjustment_pct: if is_no_beatmatch_final { 0.0 } else { bpm_decision.adjustment_pct },
+        tempo_direction: if is_no_beatmatch_final { "none".to_string() } else { bpm_decision.direction },
+        incoming_playback_rate,
+        outgoing_target_rate,
         beat_alignment_offset_sec,
         meter_compatible,
         meter_summary,
@@ -1481,5 +1766,149 @@ pub fn plan_dj_transition(
         reasons,
         rejected_alternatives,
         rejection_reason: None,
+        outgoing_cue_in_sec: (out_cue_in_sec * 100.0).round() / 100.0,
+        min_listening_sec: policy.min_listening_sec,
+        min_hook_exposure_sec: policy.min_hook_exposure_sec,
+        target_window_sec: policy.target_window_sec,
+        max_exposure_sec: policy.hard_max_exposure_sec,
+        hook_verified,
+        selected_exit_reason,
+        max_exposure_enforced,
+    }
+}
+
+#[cfg(test)]
+mod stage5_exposure_enforcement_tests {
+    use super::*;
+    use crate::db::models::{MeterAnalysis, PhraseMarker, TrackTimingProfile};
+
+    fn make_timing(bpm: f64, dur_sec: f64, beatgrid_conf: f64, downbeat_conf: f64) -> TrackTimingProfile {
+        let step_ms = (60_000.0 / bpm).round() as i64;
+        let max_ms = (dur_sec * 1000.0) as i64;
+        let mut beats = Vec::new();
+        let mut downbeats = Vec::new();
+        let mut ms = 0i64;
+        let mut idx = 0usize;
+        while ms <= max_ms {
+            beats.push(ms);
+            if idx % 4 == 0 {
+                downbeats.push(ms);
+            }
+            ms += step_ms;
+            idx += 1;
+        }
+        TrackTimingProfile {
+            average_bpm: bpm,
+            beatgrid_confidence: beatgrid_conf,
+            bpm_confidence: beatgrid_conf,
+            downbeat_confidence: downbeat_conf,
+            downbeat_offset_ms: 0,
+            is_variable_tempo: false,
+            tempo_drift_bpm: 0.1,
+            meter: MeterAnalysis {
+                beats_per_bar: 4,
+                confidence: 0.9,
+                meter_label: "4/4".to_string(),
+            },
+            tempo_map: Vec::new(),
+            beat_timestamps_ms: beats,
+            downbeat_timestamps_ms: downbeats,
+            ..Default::default()
+        }
+    }
+
+    fn marker(sec_type: &str, start_s: f64, end_s: f64, conf: f64) -> PhraseMarker {
+        PhraseMarker {
+            section_type: sec_type.to_string(),
+            start_ms: (start_s * 1000.0) as i64,
+            end_ms: (end_s * 1000.0) as i64,
+            energy_level: 0.85,
+            bass_energy: 0.80,
+            vocal_activity: 0.40,
+            confidence: conf,
+            bar_index: 0,
+            sub_bass_energy: 0.70,
+            mid_energy: 0.70,
+            high_energy: 0.65,
+            loudness_lufs_est: -10.0,
+        }
+    }
+
+    #[test]
+    fn stage5_enforces_independent_policies_caps_180s_and_handles_missing_hooks() {
+        let ctx = PartyDecisionContext {
+            dj_level: DjLevel::Level2SmartMixing,
+            mood_id: "house_party".to_string(),
+            target_energy: 0.78,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level2SmartMixing),
+        };
+        let inc = TrackTransitionInput {
+            track_id: "inc".to_string(),
+            deck_id: 1,
+            title: "Incoming".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(124.0),
+            sections: vec![marker("groove", 0.0, 90.0, 0.88)],
+            timing_profile: Some(make_timing(124.0, 200.0, 0.90, 0.88)),
+            ..Default::default()
+        };
+
+        // 1. Uncertain hook markers (confidence = 0.35) MUST yield hook_verified = false and never stall
+        let uncertain_out = TrackTransitionInput {
+            track_id: "uncertain".to_string(),
+            duration_sec: 160.0,
+            bpm: Some(124.0),
+            sections: vec![
+                marker("chorus", 20.0, 60.0, 0.35),
+                marker("outro", 130.0, 160.0, 0.85),
+            ],
+            timing_profile: Some(make_timing(124.0, 160.0, 0.90, 0.88)),
+            ..Default::default()
+        };
+        let p_uncertain = plan_dj_transition(&uncertain_out, &inc, &ctx);
+        assert!(!p_uncertain.hook_verified);
+        assert_eq!(p_uncertain.selected_exit_reason, "phrase_window_no_verified_hook");
+        assert!(p_uncertain.scheduled_execution_sec >= 12.0 && p_uncertain.scheduled_execution_sec <= 160.0);
+
+        // 2. Hard max 180s without safe beatmix boundary enforces safe fallback cut (no unsafe beatmix)
+        let overlong_unaligned = TrackTransitionInput {
+            track_id: "long_unaligned".to_string(),
+            duration_sec: 320.0,
+            bpm: Some(124.0),
+            sections: Vec::new(),
+            timing_profile: None,
+            ..Default::default()
+        };
+        let inc_diff_bpm = TrackTransitionInput {
+            bpm: Some(98.0),
+            timing_profile: Some(make_timing(98.0, 200.0, 0.85, 0.85)),
+            ..inc.clone()
+        };
+        let p_cap_fallback = plan_dj_transition(&overlong_unaligned, &inc_diff_bpm, &ctx);
+        assert!(p_cap_fallback.scheduled_execution_sec <= 180.0);
+        assert!(p_cap_fallback.max_exposure_enforced);
+        assert_eq!(p_cap_fallback.selected_exit_reason, "hard_max_exposure_fallback");
+        assert_eq!(p_cap_fallback.selected_technique, "safe_quick_cut");
+        assert_eq!(p_cap_fallback.bpm_relationship, BpmRelationship::NoBeatmatch);
+
+        // 3. Verified hook + soft target guides exit after hook without forcing cut at target
+        let verified_hook_track = TrackTransitionInput {
+            track_id: "verified_hook".to_string(),
+            duration_sec: 240.0,
+            cue_in_sec: Some(10.0),
+            bpm: Some(124.0),
+            sections: vec![
+                marker("verse", 10.0, 50.0, 0.85),
+                marker("chorus", 50.0, 95.0, 0.92),
+                marker("outro", 145.0, 185.0, 0.88),
+            ],
+            timing_profile: Some(make_timing(124.0, 240.0, 0.90, 0.88)),
+            ..Default::default()
+        };
+        let p_hook = plan_dj_transition(&verified_hook_track, &inc, &ctx);
+        assert!(p_hook.hook_verified);
+        assert!(p_hook.scheduled_execution_sec >= 65.0);
+        assert!(p_hook.scheduled_execution_sec <= 190.0);
     }
 }

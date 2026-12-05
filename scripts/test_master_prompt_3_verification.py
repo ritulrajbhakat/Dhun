@@ -66,10 +66,19 @@ def main():
     print(f"  ✓ Party Room Created: {room_id} ('{room['party_name']}')")
     print(f"  ✓ Room Code: {room['room_code']}, Capacity: {room['party_size']} ({room['attendee_count']} attendees)")
 
-    # Check Screen B Cinematic Preparation Checkpoints
+    # Check Screen B Cinematic Preparation Checkpoints (wait up to 35s for async intake worker if tracks are acquiring)
     print("\n[TEST 3] Screen B Real Preparation Checkpoints...")
-    status, readiness = req(f"/api/local/rooms/{room_id}/readiness", headers=host_headers)
-    assert status == 200, f"Readiness check failed: {status}"
+    readiness = {}
+    for _ in range(70):
+        status, readiness = req(f"/api/local/rooms/{room_id}/readiness", headers=host_headers)
+        assert status == 200, f"Readiness check failed: {status}"
+        if (
+            readiness.get('opening_sequence_count', 0) >= 3
+            and readiness.get('audio_files_verified') is True
+            and readiness.get('dsp_analysis_verified') is True
+        ):
+            break
+        time.sleep(0.5)
     print(f"  ✓ Opening Sequence Tracks: {readiness.get('opening_sequence_count', 0)}")
     print(f"  ✓ Playable Buffers Duration: {readiness.get('opening_duration_sec', 0.0):.1f}s (required >= 300s)")
     print(f"  ✓ Audio Files Verified: {readiness.get('audio_files_verified', False)}")
@@ -284,7 +293,18 @@ def main():
     guest_token = guest_res["guest_token"]
     guest_headers = {"Authorization": f"Bearer {guest_token}", "X-Guest-Token": guest_token}
 
-    guest_sub = {"url": "https://www.youtube.com/watch?v=kJQP7kiw5Fk"} # Despacito
+    # Avoid artificial URL collision with the randomly seeded host catalogue pool
+    _, room_dash = req(f"/api/local/rooms/{room_id}", headers=host_headers)
+    seeded_vids = {s.get("provider_video_id") for s in (room_dash.get("submissions", []) if isinstance(room_dash, dict) else [])}
+    candidate_guest_urls = [
+        "https://www.youtube.com/watch?v=kJQP7kiw5Fk",
+        "https://www.youtube.com/watch?v=JGwWNGJdvx8",
+        "https://www.youtube.com/watch?v=OPf0YbXqDm0",
+        "https://www.youtube.com/watch?v=fRh_vgS2dFE",
+        "https://www.youtube.com/watch?v=Z1BCujX3pw8",
+    ]
+    chosen_guest_url = next((u for u in candidate_guest_urls if u.split("v=")[-1] not in seeded_vids), candidate_guest_urls[-1])
+    guest_sub = {"url": chosen_guest_url}
     status, sub_res = req(f"/api/local/rooms/{room_id}/submissions", method="POST", data=guest_sub, headers=guest_headers)
     assert status == 200, f"Guest submission failed: {status} {sub_res}"
     guest_sub_id = sub_res["id"]

@@ -8,6 +8,7 @@ import {
   DjLevel,
   DjTechniqueId,
   EqBassHandoverSchedule,
+  PairwiseTransitionPlanRecord,
   RejectedTechniqueAlternative,
   TrackSectionMarker,
   TrackTimingProfile,
@@ -65,6 +66,92 @@ export function createTempoPolicyForLevel(level: DjLevel): TempoQualityPolicy {
   }
 }
 
+export interface ExposureWindowPolicy {
+  minListeningSec: number;
+  minHookExposureSec: number;
+  targetWindowSec: number;
+  hardMaxExposureSec: number;
+}
+
+export function computeExposureWindowPolicy(
+  durationSec: number,
+  targetEnergy: number
+): ExposureWindowPolicy {
+  const safeDur = Math.max(4.0, durationSec || 180.0);
+  const e = Math.max(0.0, Math.min(1.0, Number.isFinite(targetEnergy) ? targetEnergy : 0.7));
+  const minListeningSec =
+    safeDur < 24.0
+      ? Math.max(4.0, Math.min(10.0, safeDur * 0.45))
+      : e >= 0.78
+      ? 10.0
+      : 12.0;
+  const minHookExposureSec = e >= 0.80 ? 10.0 : e < 0.65 ? 15.0 : 12.0;
+  const targetWindowSec = Math.max(120.0, Math.min(150.0, 150.0 - e * 30.0));
+  return {
+    minListeningSec,
+    minHookExposureSec,
+    targetWindowSec,
+    hardMaxExposureSec: 180.0,
+  };
+}
+
+export function extractVerifiedHookWindows(
+  sections: TrackSectionMarker[] = [],
+  timingProfile: TrackTimingProfile | null = null,
+  durationSec: number = 300.0
+): Array<[number, number]> {
+  const safeDur = Math.max(0.0, durationSec || 0.0);
+  const raw: Array<[number, number]> = [];
+  if (timingProfile?.hook_candidates) {
+    for (const cand of timingProfile.hook_candidates) {
+      const alignedOk = Boolean(cand.is_aligned_hook || cand.alignment_status === 'verified');
+      if (!alignedOk || !(cand.is_musical_hook || cand.is_audience_popular) || (cand.combined_hook_score ?? 0) < 0.55) {
+        continue;
+      }
+      const stMs = (cand.audio_start_ms ?? 0) > 0 ? cand.audio_start_ms! : cand.entry_cue_ms;
+      const enMs = (cand.audio_end_ms ?? 0) > 0 ? cand.audio_end_ms! : cand.exit_cue_ms;
+      const st = Math.max(0.0, stMs / 1000.0);
+      const en = Math.min(safeDur, enMs / 1000.0);
+      if (en > st + 2.5) raw.push([st, en]);
+    }
+  }
+  for (const sec of sections) {
+    if ((sec.confidence ?? 0) < 0.55) continue;
+    if (['chorus', 'hook', 'drop', 'peak'].includes(sec.section_type)) {
+      const st = Math.max(0.0, sec.start_ms / 1000.0);
+      const en = Math.min(safeDur, sec.end_ms / 1000.0);
+      if (en > st + 2.5) raw.push([st, en]);
+    }
+  }
+  if (raw.length === 0) return raw;
+  raw.sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const [st, en] of raw) {
+    const last = merged[merged.length - 1];
+    if (last && st <= last[1] + 0.1) {
+      if (en > last[1]) last[1] = en;
+    } else {
+      merged.push([st, en]);
+    }
+  }
+  return merged;
+}
+
+export function calculateCumulativeHookExposureSec(
+  verifiedHooks: Array<[number, number]>,
+  fromSec: number,
+  toSec: number
+): number {
+  if (toSec <= fromSec) return 0.0;
+  let total = 0.0;
+  for (const [hs, he] of verifiedHooks) {
+    const lo = Math.max(hs, fromSec);
+    const hi = Math.min(he, toSec);
+    if (hi > lo) total += hi - lo;
+  }
+  return total;
+}
+
 export interface TrackDecisionInput {
   trackId: string;
   deckId: number;
@@ -85,6 +172,10 @@ export interface TrackDecisionInput {
   isPercussionHeavy?: boolean;
   predictedEnergyDirection?: string | null;
   vocalStyle?: string | null;
+  maxExposureSec?: number;
+  minListeningSec?: number;
+  minHookExposureSec?: number;
+  targetWindowSec?: number;
 }
 
 export interface PartyDecisionContext {
@@ -481,28 +572,55 @@ export function planDjTransition(
     inGenres.length > 0 &&
     !outGenres.some((og) => inGenres.some((ig) => og.toLowerCase() === ig.toLowerCase()));
 
-  // Enforce meaningful listening exposure: outgoing track must play for at least ~10-15s before mix-out
-  const minListeningExposure = Math.max(
-    10.0,
-    Math.min(
-      12.0,
-      outgoing.durationSec > 20.0 ? outgoing.durationSec - 8.0 : outgoing.durationSec * 0.5
-    )
-  );
-  const minEarliestExitSec = Math.min(
-    Math.max(outgoing.currentPosSec + minListeningExposure, (outgoing.cueInSec ?? 0) + minListeningExposure),
-    Math.max(1.0, outgoing.durationSec - 3.0)
-  );
+  const exposurePolicy = computeExposureWindowPolicy(outgoing.durationSec, party.targetEnergy);
+  if (typeof outgoing.minListeningSec === 'number' && outgoing.minListeningSec > 0) {
+    exposurePolicy.minListeningSec = Math.max(4.0, Math.min(12.0, outgoing.minListeningSec));
+  }
+  if (typeof outgoing.minHookExposureSec === 'number' && outgoing.minHookExposureSec > 0) {
+    exposurePolicy.minHookExposureSec = Math.max(10.0, Math.min(15.0, outgoing.minHookExposureSec));
+  }
+  if (typeof outgoing.targetWindowSec === 'number' && outgoing.targetWindowSec > 0) {
+    exposurePolicy.targetWindowSec = Math.max(120.0, Math.min(150.0, outgoing.targetWindowSec));
+  }
+  if (typeof outgoing.maxExposureSec === 'number' && outgoing.maxExposureSec > 0) {
+    exposurePolicy.hardMaxExposureSec = Math.max(16.0, Math.min(180.0, outgoing.maxExposureSec));
+  }
 
-  // Select outgoing exit phrase boundary (protecting build-ups, hooks & meaningful exposure!)
+  const outCueInSec = Math.max(0.0, Math.min(Math.max(0.0, outgoing.durationSec - 4.0), outgoing.cueInSec ?? 0.0));
+  const minEarliestExitSec = Math.min(
+    Math.max(outgoing.currentPosSec, outCueInSec) + exposurePolicy.minListeningSec,
+    Math.max(1.0, outgoing.durationSec - 2.0)
+  );
+  const hardMaxExitSec = Math.max(
+    minEarliestExitSec,
+    Math.min(outgoing.durationSec, outCueInSec + exposurePolicy.hardMaxExposureSec)
+  );
+  const softTargetExitSec = Math.min(hardMaxExitSec, outCueInSec + exposurePolicy.targetWindowSec);
+
+  const verifiedHooks = extractVerifiedHookWindows(
+    outgoing.sections || [],
+    outgoing.timingProfile || null,
+    outgoing.durationSec
+  );
+  const hookVerified = verifiedHooks.some(([s, e]) => e > outCueInSec + 1.0 && s < hardMaxExitSec - 1.0);
+  if (!hookVerified) {
+    reasons.push('No high-confidence verified hook markers; using safe musical phrase structure without stalling.');
+  }
+
+  // Select outgoing exit phrase boundary inside [minEarliestExitSec, hardMaxExitSec]
   const outSections = outgoing.sections || [];
-  const upcomingOut = outSections.filter((s) => s.end_ms / 1000 > minEarliestExitSec + 1.0);
+  const upcomingOut = outSections.filter((s) => {
+    const stSec = s.start_ms / 1000;
+    const enSec = s.end_ms / 1000;
+    return enSec > minEarliestExitSec + 0.5 && stSec < hardMaxExitSec;
+  });
   const activeOut = outSections.find(
     (s) => outgoing.currentPosSec >= s.start_ms / 1000 && outgoing.currentPosSec < s.end_ms / 1000
   );
   const protectingBuild = Boolean(activeOut && activeOut.section_type === 'build' && (activeOut.confidence ?? 0) >= 0.55);
 
-  let outMixOutSec = Math.max(minEarliestExitSec, outgoing.durationSec - 8.0);
+  let foundPhraseExit = false;
+  let outMixOutSec = Math.max(minEarliestExitSec, Math.min(hardMaxExitSec, hardMaxExitSec - 4.0));
   let outSectionType = 'phrase';
   let outVocalAct = 0.45;
   let outEnergy = outgoing.overallEnergy ?? 0.7;
@@ -515,53 +633,73 @@ export function planDjTransition(
       const startMs = sec.start_ms ?? sec.startMs ?? 0;
       const endMs = sec.end_ms ?? sec.endMs ?? (outgoing.durationSec * 1000);
       const st = Math.max(minEarliestExitSec, startMs / 1000);
-      const en = Math.min(outgoing.durationSec, endMs / 1000);
+      const en = Math.min(hardMaxExitSec, endMs / 1000);
+      if (st > hardMaxExitSec) continue;
       if (sType === 'build') {
         const nextSec = upcomingOut[i + 1] as any;
         const nextType = nextSec ? (nextSec.section_type || nextSec.sectionType) : null;
-        if (nextType && ['drop', 'peak', 'chorus'].includes(nextType)) {
-          continue; // Never cut a build-up right before its drop/payoff!
+        if (nextType && ['drop', 'peak', 'chorus'].includes(nextType) && en < hardMaxExitSec - 4.0) {
+          continue; // Never cut a build-up right before its drop/payoff unless near hard cap!
         }
       }
       let sc = 0;
-      let exitPt = Math.max(minEarliestExitSec, st);
+      let rawExitPt = Math.max(minEarliestExitSec, st);
       switch (sType) {
         case 'outro':
           sc += 5.0;
-          exitPt = Math.max(minEarliestExitSec, st);
+          rawExitPt = st;
           break;
         case 'breakdown':
           sc += 4.2;
-          exitPt = Math.max(minEarliestExitSec, st);
+          rawExitPt = st;
           break;
         case 'instrumental':
         case 'groove':
           sc += 3.8;
-          exitPt = Math.max(minEarliestExitSec, st);
+          rawExitPt = st;
           break;
         case 'chorus':
         case 'peak':
           sc += 3.4;
-          exitPt = Math.max(minEarliestExitSec, Math.max(st, en - 8.0));
+          rawExitPt = Math.max(st, en - 8.0);
           break;
         case 'drop':
           sc += 2.6;
-          exitPt = Math.max(minEarliestExitSec, Math.max(st, en - 4.0));
+          rawExitPt = Math.max(st, en - 4.0);
           break;
         case 'verse':
           sc += 2.2;
-          exitPt = Math.max(minEarliestExitSec, Math.min(en, outgoing.durationSec - 4.0));
+          rawExitPt = Math.max(st, Math.min(en, hardMaxExitSec - 2.0));
           break;
         default:
           sc += 1.5;
-          exitPt = Math.max(minEarliestExitSec, st);
+          rawExitPt = st;
       }
-      if (outgoing.durationSec - exitPt < 2.0) sc -= 2.5;
+      const exitPt = Math.max(minEarliestExitSec, Math.min(hardMaxExitSec, rawExitPt));
+
+      if (hookVerified) {
+        const hookExpAtExit = calculateCumulativeHookExposureSec(verifiedHooks, outCueInSec, exitPt);
+        if (hookExpAtExit >= exposurePolicy.minHookExposureSec) {
+          sc += 4.5;
+        } else {
+          sc -= 6.0;
+        }
+      }
+
+      const spanFromCue = exitPt - outCueInSec;
+      if (spanFromCue >= exposurePolicy.targetWindowSec * 0.85) {
+        sc += 2.2;
+      } else if (outgoing.durationSec > exposurePolicy.targetWindowSec + 15.0 && exitPt < softTargetExitSec - 30.0) {
+        sc -= 1.8;
+      }
+
+      if (outgoing.durationSec - exitPt < 2.0 && outgoing.durationSec <= hardMaxExitSec + 0.5) sc -= 2.5;
       const vocalAct = sec.vocal_activity ?? sec.vocalActivity ?? 0.45;
       if (vocalAct < 0.40) sc += 0.8;
       if (!best || sc > best.sc) best = { sec, exitPt, sc, sType, vocalAct, energyLevel: sec.energy_level ?? sec.energyLevel ?? 0.7 };
     }
     if (best) {
+      foundPhraseExit = true;
       if (protectingBuild) {
         reasons.push('Protected active build-up so its drop/payoff completes before mix-out.');
       }
@@ -948,34 +1086,86 @@ export function planDjTransition(
         : Math.max(0.5, Math.min(maxFitSec, musicalDurationSec));
   const durationSec = audioCrossfadeSec;
 
-  // Snap scheduled execution time to nearest outgoing downbeat when beatgrid or downbeat is confident
-  // Enforcing meaningful listening exposure (> 10-15s) so the track never cuts out prematurely!
+  // Snap scheduled execution time strictly inside [minEarliestExitSec, maxAllowedExec]
+  const maxAllowedExec = Math.max(
+    minEarliestExitSec,
+    Math.min(hardMaxExitSec, Math.max(outgoing.currentPosSec, outgoing.durationSec - audioCrossfadeSec))
+  );
   let scheduledExecutionSec = Math.max(
     minEarliestExitSec,
-    Math.min(
-      Math.max(outgoing.currentPosSec, outgoing.durationSec - durationSec),
-      outMixOutSec
-    )
+    Math.min(maxAllowedExec, outMixOutSec)
   );
   let beatAlignmentOffsetSec = 0;
+  let snappedDownbeatBeforeCap = false;
 
   if ((downbeatConfidence >= 0.50 || beatgridConfidence >= 0.50) && outgoing.timingProfile?.downbeat_timestamps_ms?.length) {
     const targetMs = Math.round(scheduledExecutionSec * 1000);
-    const futureDownbeats = outgoing.timingProfile.downbeat_timestamps_ms.filter(
-      (ms) => ms / 1000 >= Math.max(outgoing.currentPosSec, minEarliestExitSec - 1.0)
-    );
+    const futureDownbeats = outgoing.timingProfile.downbeat_timestamps_ms.filter((ms) => {
+      const s = ms / 1000;
+      return s >= Math.max(outgoing.currentPosSec, minEarliestExitSec - 0.5) && s <= maxAllowedExec;
+    });
     if (futureDownbeats.length > 0) {
       let nearest = futureDownbeats[0];
       for (const ms of futureDownbeats) {
         if (Math.abs(ms - targetMs) < Math.abs(nearest - targetMs)) nearest = ms;
       }
       const snapped = nearest / 1000;
-      if (Math.abs(snapped - scheduledExecutionSec) <= beatSec * 4.0 && snapped + durationSec <= outgoing.durationSec) {
+      if (Math.abs(snapped - scheduledExecutionSec) <= beatSec * 4.0 && snapped + audioCrossfadeSec <= outgoing.durationSec) {
         beatAlignmentOffsetSec = Number((snapped - scheduledExecutionSec).toFixed(3));
         scheduledExecutionSec = snapped;
+        snappedDownbeatBeforeCap = true;
       }
     }
   }
+
+  let finalDurationSec = audioCrossfadeSec;
+  let finalDurationBeats = durationBeats;
+  let finalDurationBars = durationBars;
+  let finalTechnique = selectedTechnique;
+  let finalBpmRel = bpmDecision.relationship;
+  let finalIncomingRate = bpmDecision.incomingPlaybackRate;
+  let finalOutgoingRate = bpmDecision.outgoingTargetRate;
+  let finalAdjPct = bpmDecision.adjustmentPct;
+  let finalDirection = bpmDecision.direction;
+
+  const capTruncated = outgoing.durationSec > hardMaxExitSec + 4.0 && scheduledExecutionSec >= hardMaxExitSec - 8.0;
+  const maxExposureEnforced = capTruncated || scheduledExecutionSec >= hardMaxExitSec - 1.5;
+  const hasSafeBeatmixAtExit =
+    finalBpmRel !== 'no_beatmatch' &&
+    meterCompatible &&
+    beatgridConfidence >= 0.65 &&
+    (snappedDownbeatBeforeCap || foundPhraseExit);
+
+  let selectedExitReason: string;
+  if (maxExposureEnforced && !hasSafeBeatmixAtExit) {
+    finalTechnique = 'safe_quick_cut';
+    beatAlignmentOffsetSec = 0.0;
+    finalDurationSec = Number(Math.max(0.25, Math.min(0.50, beatSec * 0.70)).toFixed(2));
+    finalDurationBeats = 4;
+    finalDurationBars = 1;
+    finalBpmRel = 'no_beatmatch';
+    finalIncomingRate = 1.0;
+    finalOutgoingRate = 1.0;
+    finalAdjPct = 0;
+    finalDirection = 'none';
+    selectedExitReason = 'hard_max_exposure_fallback';
+    reasons.push(
+      `Hard maximum exposure (${exposurePolicy.hardMaxExposureSec}s) reached without safe beatmix boundary — enforcing safe fallback cut.`
+    );
+  } else if (maxExposureEnforced) {
+    selectedExitReason = 'hard_max_exposure_beatmix';
+    reasons.push(`Enforced ${exposurePolicy.hardMaxExposureSec}s hard maximum exposure at aligned boundary (${scheduledExecutionSec.toFixed(2)}s).`);
+  } else if (hookVerified) {
+    const hookHeard = calculateCumulativeHookExposureSec(verifiedHooks, outCueInSec, scheduledExecutionSec);
+    selectedExitReason =
+      scheduledExecutionSec - outCueInSec >= exposurePolicy.targetWindowSec * 0.85 &&
+      hookHeard >= exposurePolicy.minHookExposureSec
+        ? 'phrase_after_hook_and_target'
+        : 'phrase_after_verified_hook';
+  } else {
+    selectedExitReason = 'phrase_window_no_verified_hook';
+  }
+  const finalAudioCrossfadeSec = finalDurationSec;
 
   const midCarveDb = vocalClash || vocalHandoverType === 'competing_lead_vocals' || vocalHandoverType === 'rap_to_melodic' || outgoing.isAcousticBallad
     ? -12
@@ -1071,11 +1261,11 @@ export function planDjTransition(
     current_bpm: outLocalBpm,
     incoming_bpm: inLocalBpm,
     target_bpm: bpmDecision.targetBpm,
-    bpm_relationship: bpmDecision.relationship,
-    tempo_adjustment_pct: bpmDecision.adjustmentPct,
-    tempo_direction: bpmDecision.direction,
-    incoming_playback_rate: bpmDecision.incomingPlaybackRate,
-    outgoing_target_rate: bpmDecision.outgoingTargetRate,
+    bpm_relationship: finalBpmRel,
+    tempo_adjustment_pct: finalAdjPct,
+    tempo_direction: finalDirection,
+    incoming_playback_rate: finalIncomingRate,
+    outgoing_target_rate: finalOutgoingRate,
     beat_alignment_offset_sec: beatAlignmentOffsetSec,
     meter_compatible: meterCompatible,
     meter_summary: meterSummary,
@@ -1083,34 +1273,182 @@ export function planDjTransition(
     bpm_confidence: bpmConfidence,
     downbeat_confidence: downbeatConfidence,
     meter_confidence: meterConfidence,
-    duration_beats: durationBeats,
-    duration_bars: durationBars,
-    duration_sec: durationSec,
-    audio_crossfade_sec: audioCrossfadeSec,
+    duration_beats: finalDurationBeats,
+    duration_bars: finalDurationBars,
+    duration_sec: finalAudioCrossfadeSec,
+    audio_crossfade_sec: finalAudioCrossfadeSec,
     musical_duration_sec: musicalDurationSec,
     vocal_overlap_policy: vocalOverlapPolicy,
     energy_progression: energyProgression,
     musical_purpose: musicalPurpose,
     vocal_handover_type: vocalHandoverType,
     eq_bass_handover_schedule: eqBassHandoverSchedule,
-    selected_technique: selectedTechnique,
+    selected_technique: finalTechnique,
     scheduled_execution_sec: Number(scheduledExecutionSec.toFixed(2)),
     confidence,
     layered_deck_id:
-      djLevel >= 3 && selectedTechnique === 'four_deck_layer'
+      djLevel >= 3 && finalTechnique === 'four_deck_layer'
         ? 2
-        : djLevel >= 4 && selectedTechnique === 'creative_mashup_layer'
+        : djLevel >= 4 && finalTechnique === 'creative_mashup_layer'
         ? 2
         : null,
     layered_role:
-      djLevel >= 3 && selectedTechnique === 'four_deck_layer'
+      djLevel >= 3 && finalTechnique === 'four_deck_layer'
         ? 'percussion_groove_layer'
-        : djLevel >= 4 && selectedTechnique === 'creative_mashup_layer'
+        : djLevel >= 4 && finalTechnique === 'creative_mashup_layer'
         ? 'vocal_mashup_over_groove'
         : null,
     reasons,
     rejected_alternatives: rejectedAlternatives,
     rejection_reason: null,
+    min_listening_sec: exposurePolicy.minListeningSec,
+    min_hook_exposure_sec: exposurePolicy.minHookExposureSec,
+    target_window_sec: exposurePolicy.targetWindowSec,
+    max_exposure_sec: exposurePolicy.hardMaxExposureSec,
+    hook_verified: hookVerified,
+    selected_exit_reason: selectedExitReason,
+    max_exposure_enforced: maxExposureEnforced,
+  };
+}
+
+/**
+ * Converts a persisted authoritative backend `PairwiseTransitionPlanRecord` directly into
+ * a `TransitionDecisionPlan` without re-deriving cue points or techniques locally.
+ */
+export function convertBackendPairwisePlanToDecisionPlan(
+  record: PairwiseTransitionPlanRecord,
+  outgoingDeckId: number,
+  incomingDeckId: number,
+  outgoingDurationSec: number,
+  incomingDurationSec: number
+): TransitionDecisionPlan {
+  const safeOutDur = Math.max(2.0, outgoingDurationSec || 180.0);
+  const safeInDur = Math.max(2.0, incomingDurationSec || 180.0);
+  const beatmixVerified = Boolean(
+    record.beatmix_ready && record.status === 'verified' && record.is_safe_beatmix
+  );
+  const rawTechnique = beatmixVerified
+    ? record.primary_technique
+    : record.fallback_technique || record.primary_technique || 'safe_quick_cut';
+  const selectedTechnique = (rawTechnique || 'safe_quick_cut') as DjTechniqueId;
+
+  const rawOutCue =
+    record.scheduled_execution_sec && record.scheduled_execution_sec > 0
+      ? record.scheduled_execution_sec
+      : record.from_cue_out_sec;
+  const clampedOutSec = Number(
+    Math.max(0.5, Math.min(safeOutDur - 0.5, rawOutCue)).toFixed(2)
+  );
+  const clampedInSec = Number(
+    Math.max(0.0, Math.min(safeInDur - 2.0, record.to_cue_in_sec || 0.0)).toFixed(2)
+  );
+  const durSec = Number(
+    Math.max(0.3, Math.min(Math.max(0.5, safeInDur - clampedInSec - 0.5), record.primary_duration_sec || 2.0)).toFixed(2)
+  );
+
+  let eqSchedule: EqBassHandoverSchedule = {
+    incoming_low_cut_until_frac: 0.45,
+    bass_swap_at_frac: 0.5,
+    outgoing_low_cut_at_frac: 0.48,
+    mid_carve_db: -6.0,
+    high_handover_frac: 0.35,
+  };
+  if (record.eq_bass_handover_schedule_json) {
+    try {
+      const parsed = JSON.parse(record.eq_bass_handover_schedule_json);
+      if (parsed && typeof parsed.bass_swap_at_frac === 'number') {
+        eqSchedule = parsed;
+      }
+    } catch { }
+  }
+
+  let rejectedAlts: RejectedTechniqueAlternative[] = [];
+  if (record.alternative_techniques_json) {
+    try {
+      const parsed = JSON.parse(record.alternative_techniques_json);
+      if (Array.isArray(parsed)) {
+        rejectedAlts = parsed.map((item) =>
+          typeof item === 'string'
+            ? { technique: item, reason: 'Alternative from authoritative backend plan' }
+            : item
+        );
+      }
+    } catch { }
+  }
+
+  return {
+    plan_id: record.id,
+    queue_revision: record.queue_revision ?? 1,
+    from_audio_fingerprint: record.from_audio_fingerprint ?? '',
+    to_audio_fingerprint: record.to_audio_fingerprint ?? '',
+    from_analysis_version: record.from_analysis_version ?? 0,
+    to_analysis_version: record.to_analysis_version ?? 0,
+    beatmix_verified: beatmixVerified,
+    fallback_ready: Boolean(record.fallback_ready),
+    authoritative: true,
+    fallback_technique: record.fallback_technique ?? 'safe_quick_cut',
+    status: 'planned',
+    outgoing_track_id: record.from_submission_id,
+    outgoing_deck_id: outgoingDeckId,
+    incoming_track_id: record.to_submission_id,
+    incoming_deck_id: incomingDeckId,
+    outgoing_mix_out_sec: clampedOutSec,
+    outgoing_phrase_boundary_sec: Number(
+      Math.max(0.5, Math.min(safeOutDur - 0.5, record.from_cue_out_sec)).toFixed(2)
+    ),
+    incoming_mix_in_sec: clampedInSec,
+    incoming_phrase_boundary_sec: clampedInSec,
+    outgoing_section_type: record.outgoing_section_type || 'phrase',
+    incoming_section_type: record.incoming_section_type || 'intro',
+    current_bpm: record.current_bpm ?? null,
+    incoming_bpm: record.incoming_bpm ?? null,
+    target_bpm: record.current_bpm ?? record.incoming_bpm ?? null,
+    bpm_relationship: (beatmixVerified
+      ? record.bpm_relationship || 'direct'
+      : 'no_beatmatch') as BpmRelationshipType,
+    tempo_adjustment_pct: Number(((1.0 - (record.incoming_playback_rate ?? 1.0)) * -100).toFixed(2)),
+    tempo_direction:
+      (record.incoming_playback_rate ?? 1.0) > 1.001
+        ? 'up'
+        : (record.incoming_playback_rate ?? 1.0) < 0.999
+          ? 'down'
+          : 'none',
+    incoming_playback_rate: record.incoming_playback_rate ?? 1.0,
+    outgoing_target_rate: record.outgoing_target_rate ?? 1.0,
+    beat_alignment_offset_sec: record.beat_alignment_offset_sec ?? 0.0,
+    meter_compatible: record.phrase_compatible,
+    meter_summary: '4/4 → 4/4',
+    beatgrid_confidence: record.beatgrid_confidence,
+    bpm_confidence: record.tempo_compatibility,
+    downbeat_confidence: record.downbeat_aligned ? Math.max(0.75, record.beatgrid_confidence) : 0.4,
+    meter_confidence: record.phrase_compatible ? 0.8 : 0.4,
+    duration_beats: record.duration_beats ?? 16,
+    duration_bars: Math.max(1, Math.round((record.duration_beats ?? 16) / 4)),
+    duration_sec: durSec,
+    audio_crossfade_sec: durSec,
+    musical_duration_sec: durSec,
+    vocal_overlap_policy: record.vocal_overlap_policy || 'avoid_vocal_clash',
+    energy_progression: record.energy_progression || 'sustain',
+    musical_purpose: beatmixVerified ? 'preserve_dance_momentum' : 'safe_fallback_handover',
+    vocal_handover_type: record.vocal_handover_type || 'clean_instrumental',
+    eq_bass_handover_schedule: eqSchedule,
+    selected_technique: selectedTechnique,
+    scheduled_execution_sec: clampedOutSec,
+    confidence: record.confidence,
+    layered_deck_id: null,
+    layered_role: null,
+    reasons: [
+      `Authoritative backend plan ${record.id} (rev=${record.queue_revision ?? 1}, status=${record.status}, beatmix_verified=${beatmixVerified}, exit_reason=${record.selected_exit_reason || 'n/a'})`,
+    ],
+    rejected_alternatives: rejectedAlts,
+    rejection_reason: null,
+    min_listening_sec: record.min_listening_sec ?? 12.0,
+    min_hook_exposure_sec: record.min_hook_exposure_sec ?? 12.0,
+    target_window_sec: record.target_window_sec ?? 135.0,
+    max_exposure_sec: record.max_exposure_sec ?? 180.0,
+    hook_verified: Boolean(record.hook_verified),
+    selected_exit_reason: record.selected_exit_reason || (beatmixVerified ? 'authoritative_beatmix' : 'authoritative_fallback'),
+    max_exposure_enforced: Boolean(record.max_exposure_enforced),
   };
 }
 
@@ -1139,6 +1477,12 @@ export class TransitionTimelineScheduler {
     }
   }
 
+  public setAuthoritativePlan(plan: TransitionDecisionPlan): TransitionDecisionPlan {
+    this.recordDiagnostic(plan);
+    this.activePlan = plan.status === 'planned' ? plan : null;
+    return plan;
+  }
+
   public scheduleOrReplan(
     outgoing: TrackDecisionInput,
     incoming: TrackDecisionInput,
@@ -1155,22 +1499,61 @@ export class TransitionTimelineScheduler {
   }
 
   /**
-   * Handles incoming track preparation delay: if the originally scheduled boundary was missed
-   * by more than 1.5 seconds, replans to the next valid outgoing musical boundary instead of
-   * forcing an off-phrase cut!
+   * Handles incoming track preparation delay and lookahead AudioContext clock scheduling.
+   * Returns `'schedule_lookahead'` inside `[target - 0.65s, target - 0.05s)`, `'execute'` at or slightly past target,
+   * or `'replan_needed'` if the scheduled boundary slipped by > 1.5s while enough runway remains.
    */
   public evaluateClockTick(
     outgoingPosSec: number,
-    outgoingDurationSec: number
-  ): 'none' | 'wait' | 'execute' | 'replan_needed' {
+    outgoingDurationSec: number,
+    runtimeExposure?: {
+      listeningSeconds?: number;
+      hookExposureSec?: number;
+      cueInSec?: number;
+    }
+  ): 'none' | 'wait' | 'schedule_lookahead' | 'execute' | 'replan_needed' {
     if (!this.activePlan || this.activePlan.status !== 'planned') return 'none';
     const target = this.activePlan.scheduled_execution_sec;
     const remaining = Math.max(0, outgoingDurationSec - outgoingPosSec);
+    const cueInSec = runtimeExposure?.cueInSec ?? 0.0;
+    const listeningSec =
+      typeof runtimeExposure?.listeningSeconds === 'number'
+        ? runtimeExposure.listeningSeconds
+        : Math.max(0, outgoingPosSec - cueInSec);
+    const hookExposureSec = runtimeExposure?.hookExposureSec ?? 0.0;
 
-    // Meaningful exposure policy: never cut away before at least 10s of listening exposure
-    // unless the entire track duration is shorter than 12s.
-    if (outgoingPosSec < Math.min(10.0, outgoingDurationSec - 2.0)) {
+    const minListeningSec = Math.min(
+      this.activePlan.min_listening_sec ?? 12.0,
+      Math.max(4.0, outgoingDurationSec - 2.0)
+    );
+    const minHookSec = this.activePlan.min_hook_exposure_sec ?? 12.0;
+    const maxExposureSec = this.activePlan.max_exposure_sec ?? 180.0;
+    const hardMaxExit = Math.min(outgoingDurationSec, cueInSec + maxExposureSec);
+
+    // 1. Minimum listening exposure guard (10-12s actual elapsed listening, never satisfied early by late cue-in!)
+    if (listeningSec < minListeningSec && outgoingPosSec < hardMaxExit - 1.5) {
       return 'wait';
+    }
+
+    // 4. Hard maximum exposure ceiling (~180s): enforce transition / safe fallback if cap is reached
+    if (listeningSec >= maxExposureSec - 1.2 || outgoingPosSec >= hardMaxExit - 0.65) {
+      if (target <= outgoingPosSec + 1.0 && outgoingPosSec > target + 1.5 && remaining > 1.5) {
+        return 'replan_needed';
+      }
+      return outgoingPosSec < hardMaxExit - 0.05 ? 'schedule_lookahead' : 'execute';
+    }
+
+    // 2. Meaningful verified hook guard: if verified hook markers exist and hook exposure hasn't finished yet,
+    // wait safely until hook finishes or track approaches hardMaxExit / buffer end (never wait if !hook_verified).
+    if (
+      this.activePlan.hook_verified &&
+      hookExposureSec < minHookSec &&
+      outgoingPosSec >= target - 0.65 &&
+      outgoingPosSec < hardMaxExit - 6.0 &&
+      remaining > this.activePlan.duration_sec + 8.0 &&
+      target <= outgoingPosSec + 1.5
+    ) {
+      return 'replan_needed';
     }
 
     // If preparation finished late and we already passed target by > 1.5s while plenty of track remains, replan!
@@ -1178,12 +1561,54 @@ export class TransitionTimelineScheduler {
       return 'replan_needed';
     }
 
-    // Trigger cleanly right at the scheduled beat/phrase boundary (within 0.2s lookahead)
-    if (outgoingPosSec >= target - 0.15) {
+    // Sample-accurate WebAudio lookahead window (0.65s prior to AudioContext cue time)
+    if (outgoingPosSec >= target - 0.65 && outgoingPosSec < target - 0.05) {
+      return 'schedule_lookahead';
+    }
+
+    // Immediate execution when already inside [-0.05s, +1.5s] window
+    if (outgoingPosSec >= target - 0.05) {
       return 'execute';
     }
 
     return 'wait';
+  }
+
+  public degradeActivePlanToFallback(
+    outgoingPosSec: number,
+    outgoingDurationSec: number,
+    reason: string
+  ): TransitionDecisionPlan | null {
+    if (!this.activePlan) return null;
+    const safeRemaining = Math.max(0.5, outgoingDurationSec - outgoingPosSec - 0.3);
+    const fallbackTech = (this.activePlan.fallback_technique || 'safe_quick_cut') as DjTechniqueId;
+    const dur = Number(Math.min(Math.max(0.4, this.activePlan.duration_sec || 2.0), safeRemaining, 3.0).toFixed(2));
+    const execAt = Number(Math.min(outgoingDurationSec - dur - 0.2, outgoingPosSec + 0.25).toFixed(2));
+    const degraded: TransitionDecisionPlan = {
+      ...this.activePlan,
+      status: 'planned',
+      beatmix_verified: false,
+      bpm_relationship: 'no_beatmatch',
+      incoming_playback_rate: 1.0,
+      outgoing_target_rate: 1.0,
+      selected_technique: fallbackTech,
+      duration_sec: dur,
+      scheduled_execution_sec: Math.max(outgoingPosSec, execAt),
+      outgoing_mix_out_sec: Math.max(outgoingPosSec, execAt),
+      musical_purpose: 'safe_fallback_handover',
+      reasons: [...this.activePlan.reasons, `Degraded to safe fallback (${fallbackTech}): ${reason}`],
+      selected_exit_reason:
+        reason.toLowerCase().includes('maximum') || reason.toLowerCase().includes('cap')
+          ? 'hard_max_exposure_fallback'
+          : 'missed_boundary_fallback',
+      max_exposure_enforced:
+        Boolean(this.activePlan.max_exposure_enforced) ||
+        reason.toLowerCase().includes('maximum') ||
+        reason.toLowerCase().includes('cap'),
+    };
+    this.recordDiagnostic(degraded);
+    this.activePlan = degraded;
+    return degraded;
   }
 
   public markExecuted(): TransitionDecisionPlan | null {

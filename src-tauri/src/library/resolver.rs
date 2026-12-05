@@ -17,7 +17,7 @@ use crate::library::downloader::{
 };
 use crate::library::ingest::ingest_audio_asset;
 use crate::library::pipeline::{
-    stage_1_validate_and_identify, stage_2_lookup_existing_metadata,
+    apply_local_analysis_to_metadata, stage_1_validate_and_identify, stage_2_lookup_existing_metadata,
     stage_4_cache_temporary_audio, stage_5_local_audio_analysis, stage_6_sync_metadata_only,
     AcquisitionStatus, AuthorizedStreamProof, PipelineOutcome,
 };
@@ -642,21 +642,7 @@ pub async fn run_local_song_pipeline_with_resolver(
             }
 
             if let Ok(analysis) = stage_5_local_audio_analysis(audio_path, &metadata.song_id) {
-                metadata.duration_ms = analysis.duration_ms;
-                metadata.original_bpm = Some(analysis.original_bpm);
-                metadata.half_time_bpm = Some(analysis.half_time_bpm);
-                metadata.double_time_bpm = Some(analysis.double_time_bpm);
-                metadata.bpm_confidence = Some(analysis.bpm_confidence);
-                metadata.musical_key = Some(analysis.musical_key.clone());
-                metadata.camelot_key = Some(analysis.camelot_key.clone());
-                metadata.key_confidence = Some(analysis.key_confidence);
-                metadata.beat_grid_json = Some(analysis.beat_grid_json.clone());
-                metadata.phrase_markers_json = Some(analysis.phrase_markers_json.clone());
-                metadata.overall_energy = Some(analysis.overall_energy);
-                metadata.danceability = Some(analysis.danceability);
-                metadata.analysis_confidence =
-                    ((analysis.bpm_confidence + analysis.key_confidence) / 2.0).clamp(0.0, 1.0);
-                metadata.processing_status = "analyzed".to_string();
+                apply_local_analysis_to_metadata(&mut metadata, &analysis);
                 metadata_source = "local_analysis".to_string();
 
                 let _ = db.upsert_global_song_metadata(

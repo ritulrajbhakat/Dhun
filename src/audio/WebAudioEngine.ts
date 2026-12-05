@@ -15,13 +15,20 @@ import {
   DjLevel,
   DjTechniqueExecutionRecord,
   DjTechniqueId,
+  PairwiseTransitionPlanRecord,
   TrackSectionMarker,
   TrackTimingProfile,
   TransitionDecisionPlan,
+  TransitionLifecycleOutcome,
+  TransitionOutcomeStatus,
 } from '../types';
 import {
+  calculateCumulativeHookExposureSec,
+  computeExposureWindowPolicy,
   TransitionTimelineScheduler,
+  convertBackendPairwisePlanToDecisionPlan,
   createTempoPolicyForLevel,
+  extractVerifiedHookWindows,
   TrackDecisionInput,
 } from './TransitionDecisionEngine';
 
@@ -38,6 +45,8 @@ export interface DeckTrackMetadata {
   genreTags?: string[];
   sections?: TrackSectionMarker[];
   timingProfile?: TrackTimingProfile | null;
+  audioFingerprint?: string;
+  analysisVersion?: number;
 }
 
 export interface IntraTrackJumpPlan {
@@ -52,6 +61,12 @@ export interface MusicalPerformanceWindow {
   sectionLabel: string;
   sectionSignature: string;
   fallbackUsed: boolean;
+  verifiedHookWindows?: Array<[number, number]>;
+  hookVerified?: boolean;
+  minListeningSec?: number;
+  minHookExposureSec?: number;
+  targetWindowSec?: number;
+  maxExposureSec?: number;
   reason: string;
   intraTrackJump: IntraTrackJumpPlan | null;
 }
@@ -74,6 +89,9 @@ interface WebAudioDeckChain {
   sourceNode: AudioBufferSourceNode | null;
   meta: DeckTrackMetadata | null;
   isPlaying: boolean;
+  isPaused: boolean;
+  pausedAtPosSec: number;
+  playbackRate: number;
   startedAtCtxTime: number;
   offsetSec: number;
   cueInSec: number;
@@ -89,6 +107,12 @@ interface WebAudioDeckChain {
   listeningSeconds: number;
   hookExposureSec: number;
   lastTickCtxTime: number;
+  verifiedHookWindows: Array<[number, number]>;
+  hookVerified: boolean;
+  minListeningSec: number;
+  minHookExposureSec: number;
+  targetWindowSec: number;
+  maxExposureSec: number;
 }
 
 export interface WebAudioDeckStatus {
@@ -117,6 +141,8 @@ export interface AutoDjEngineCallbacks {
     execution: DjTechniqueExecutionRecord
   ) => void;
   onTransitionPlanned?: (plan: TransitionDecisionPlan) => void;
+  onTransitionOutcome?: (outcome: TransitionLifecycleOutcome) => void;
+  onTransitionRecoveryNeeded?: (reason: string, fromDeckId: number) => void;
   onTechniqueExecuted?: (execution: DjTechniqueExecutionRecord) => void;
   onTrackEnded?: (deckId: number, submissionId: string, listeningSeconds?: number, hookExposureSec?: number) => void;
   onSnapshot?: (snapshots: WebAudioDeckStatus[]) => void;
@@ -341,23 +367,34 @@ export function planMusicalPerformanceWindow(
   const subId = meta?.submissionId || 'unknown';
   const hasBpm = Boolean(meta?.bpm && meta.bpm > 40);
 
-  // Strict honesty: fall back to safe full-track playback if no reliable section analysis exists
+  const policy = computeExposureWindowPolicy(safeDur, targetEnergy);
+  const maxAllowedWindowExit = Math.min(safeDur, policy.hardMaxExposureSec);
+  const verifiedHooks = extractVerifiedHookWindows(sections, meta?.timingProfile ?? null, safeDur);
+  const hookVerified = verifiedHooks.some(([s, e]) => e > 1.0 && s < maxAllowedWindowExit - 1.0);
+
+  // Strict honesty: fall back to safe phrase window (capped by hard maximum exposure) if sections are weak
   const confidentSections = sections.filter(
     (s) => (s.confidence ?? 0) >= 0.55 && s.end_ms > s.start_ms + 2500
   );
   if (!hasBpm || safeDur < 24 || confidentSections.length < 2) {
     return {
       cueInSec: 0,
-      cueOutSec: safeDur,
+      cueOutSec: Number(maxAllowedWindowExit.toFixed(2)),
       sectionLabel: 'full_track_fallback',
-      sectionSignature: `${subId}:0-${Math.round(safeDur * 1000)}`,
+      sectionSignature: `${subId}:0-${Math.round(maxAllowedWindowExit * 1000)}`,
       fallbackUsed: true,
+      verifiedHookWindows: verifiedHooks,
+      hookVerified,
+      minListeningSec: policy.minListeningSec,
+      minHookExposureSec: policy.minHookExposureSec,
+      targetWindowSec: policy.targetWindowSec,
+      maxExposureSec: policy.hardMaxExposureSec,
       reason:
         !hasBpm
-          ? 'BPM unverified — playing full track without forced section cuts.'
+          ? 'BPM unverified — playing within 180s max exposure cap without forced section cuts.'
           : safeDur < 24
           ? 'Short track (<24s) — playing full duration without section trimming.'
-          : 'Section confidence below threshold — safe full-track phrase fallback.',
+          : 'Section confidence below threshold — safe phrase fallback capped at 180s.',
       intraTrackJump: null,
     };
   }
@@ -404,32 +441,38 @@ export function planMusicalPerformanceWindow(
     sections.findIndex((s) => s.start_ms === chosenStart.start_ms && s.end_ms === chosenStart.end_ms)
   );
 
-  // Determine phrase-aligned exit boundary based on DJ Level
-  const targetWindowSec =
-    djLevel === 4 ? 52 : djLevel === 3 ? 68 : djLevel === 2 ? 110 : 140;
-
+  // Independent Stage 5 soft target window (120-150s) & hard maximum exposure (180s)
+  const targetWindowSec = policy.targetWindowSec;
   const cueInSec = Math.max(0, Math.min(safeDur - 12, chosenStart.start_ms / 1000));
-  let cueOutSec = safeDur;
+  const hardMaxExitSec = Math.min(safeDur, cueInSec + policy.hardMaxExposureSec);
+  let cueOutSec = hardMaxExitSec;
   let endSectionType = chosenStart.section_type;
 
-  // Walk forward along real analyzed phrase boundaries until reaching target musical moment length
+  // Walk forward along real analyzed phrase boundaries toward soft target without cutting verified hooks early
   for (let i = fullStartIdx; i < sections.length; i++) {
     const sec = sections[i];
-    const endSec = Math.min(safeDur, sec.end_ms / 1000);
+    const endSec = Math.min(hardMaxExitSec, sec.end_ms / 1000);
     const span = endSec - cueInSec;
-    if (sec.section_type === 'outro' && (sec.confidence ?? 0) >= 0.50 && sec.start_ms / 1000 - cueInSec >= 18) {
-      cueOutSec = Math.min(safeDur, sec.start_ms / 1000);
+    const hookHeardHere = calculateCumulativeHookExposureSec(verifiedHooks, cueInSec, endSec);
+    const hookSatisfiedHere = !hookVerified || hookHeardHere >= policy.minHookExposureSec;
+    if (
+      sec.section_type === 'outro' &&
+      (sec.confidence ?? 0) >= 0.50 &&
+      sec.start_ms / 1000 - cueInSec >= Math.max(18, policy.minListeningSec) &&
+      hookSatisfiedHere
+    ) {
+      cueOutSec = Math.min(hardMaxExitSec, sec.start_ms / 1000);
       endSectionType = i > fullStartIdx ? sections[i - 1].section_type : chosenStart.section_type;
       break;
     }
-    if (span >= targetWindowSec && span >= 24) {
+    if (span >= targetWindowSec && span >= 24 && hookSatisfiedHere) {
       cueOutSec = endSec;
       endSectionType = sec.section_type;
       break;
     }
   }
 
-  cueOutSec = Math.max(Math.min(safeDur, cueInSec + 16), Math.min(safeDur, cueOutSec));
+  cueOutSec = Math.max(Math.min(hardMaxExitSec, cueInSec + Math.max(16, policy.minListeningSec)), Math.min(hardMaxExitSec, cueOutSec));
 
   // Level 3–4 optional intra-track beat-aligned jump: skip a mid-window low-energy breakdown
   // straight into a confident build/drop when party energy target is high (>= 0.70)
@@ -477,11 +520,17 @@ export function planMusicalPerformanceWindow(
 
   return {
     cueInSec: Number(cueInSec.toFixed(2)),
-    cueOutSec: Number(cueOutSec.toFixed(2)),
+    cueOutSec: Number(Math.min(hardMaxExitSec, cueOutSec).toFixed(2)),
     sectionLabel: label,
     sectionSignature: `${subId}:${chosenStart.start_ms}-${chosenStart.end_ms}`,
     fallbackUsed: false,
-    reason: `Phrase-aligned ${label} moment (${cueInSec.toFixed(1)}s–${cueOutSec.toFixed(1)}s) for L${djLevel} at ${Math.round(targetEnergy * 100)}% energy.`,
+    verifiedHookWindows: verifiedHooks,
+    hookVerified,
+    minListeningSec: policy.minListeningSec,
+    minHookExposureSec: policy.minHookExposureSec,
+    targetWindowSec: policy.targetWindowSec,
+    maxExposureSec: policy.hardMaxExposureSec,
+    reason: `Phrase-aligned ${label} moment (${cueInSec.toFixed(1)}s–${cueOutSec.toFixed(1)}s, soft target ${targetWindowSec.toFixed(0)}s, cap ${policy.hardMaxExposureSec.toFixed(0)}s).`,
     intraTrackJump,
   };
 }
@@ -502,6 +551,29 @@ export class FourDeckWebAudioEngine {
   private playedSectionSignatures: Set<string> = new Set();
   private timelineScheduler = new TransitionTimelineScheduler();
   private recentTechniques: string[] = [];
+  private authoritativeContextActive = false;
+  private activeQueueRevision = 1;
+  private authoritativePlansByPair = new Map<string, PairwiseTransitionPlanRecord>();
+  private supersededPlanKeys = new Set<string>();
+  private scheduledExecutionKey: string | null = null;
+  private lastReportedSchedulePlanId: string | null = null;
+  private lastRecoveryKey: string | null = null;
+  private lastRecoveryAtMs: number = 0;
+
+  private getPlanVersionKey(p: PairwiseTransitionPlanRecord): string {
+    return `${p.id}::rev_${p.queue_revision ?? 1}::lvl_${p.dj_level ?? this.djLevel}::mood_${p.mood_id || this.activeMoodId}`;
+  }
+
+  private emitRecoveryNeeded(reason: string, fromDeckId: number): void {
+    const key = `${fromDeckId}::${reason}`;
+    const nowMs = Date.now();
+    if (this.lastRecoveryKey === key && nowMs - this.lastRecoveryAtMs < 1200) {
+      return;
+    }
+    this.lastRecoveryKey = key;
+    this.lastRecoveryAtMs = nowMs;
+    this.callbacks.onTransitionRecoveryNeeded?.(reason, fromDeckId);
+  }
 
   public init(customCtx?: BaseAudioContext): void {
     if (this.ctx) return;
@@ -620,6 +692,9 @@ export class FourDeckWebAudioEngine {
         sourceNode: null,
         meta: null,
         isPlaying: false,
+        isPaused: false,
+        pausedAtPosSec: 0,
+        playbackRate: 1.0,
         startedAtCtxTime: 0,
         offsetSec: 0,
         cueInSec: 0,
@@ -635,6 +710,12 @@ export class FourDeckWebAudioEngine {
         listeningSeconds: 0,
         hookExposureSec: 0,
         lastTickCtxTime: 0,
+        verifiedHookWindows: [],
+        hookVerified: false,
+        minListeningSec: 12.0,
+        minHookExposureSec: 12.0,
+        targetWindowSec: 135.0,
+        maxExposureSec: 180.0,
       };
     });
   }
@@ -664,13 +745,229 @@ export class FourDeckWebAudioEngine {
   }
 
   public cancelPendingTransition(reason: string): TransitionDecisionPlan | null {
+    const active = this.timelineScheduler.getActivePlan();
+    this.scheduledExecutionKey = null;
+    if (active) {
+      this.emitOutcomeFromPlan(active, 'interrupted', {
+        interruption_reason: reason,
+        interrupted: true,
+        host_skipped: reason.toLowerCase().includes('skip'),
+      });
+    }
     return this.timelineScheduler.cancelActivePlan(reason);
+  }
+
+  /**
+   * Synchronizes the authoritative backend queue revision, DJ configuration, and active
+   * non-superseded pairwise plans. Immediately invalidates any pending scheduled plan whose
+   * identity, audio fingerprint, analysis version, DJ level, mood, or queue adjacency changed.
+   */
+  public syncAuthoritativeContext(ctx: {
+    queueRevision: number;
+    djLevel: DjLevel;
+    moodId: string;
+    activePlans: PairwiseTransitionPlanRecord[];
+  }): void {
+    this.authoritativeContextActive = true;
+    const prevPlans = new Map(this.authoritativePlansByPair);
+    this.activeQueueRevision = Math.max(this.activeQueueRevision, ctx.queueRevision || 1);
+    this.djLevel = ctx.djLevel;
+    this.activeMoodId = ctx.moodId || this.activeMoodId;
+
+    const nextMap = new Map<string, PairwiseTransitionPlanRecord>();
+    for (const p of ctx.activePlans || []) {
+      const vKey = this.getPlanVersionKey(p);
+      if (p.superseded) {
+        this.supersededPlanKeys.add(vKey);
+        continue;
+      }
+      nextMap.set(`${p.from_submission_id}::${p.to_submission_id}`, p);
+    }
+    for (const old of prevPlans.values()) {
+      const pairKey = `${old.from_submission_id}::${old.to_submission_id}`;
+      const cur = nextMap.get(pairKey);
+      const oldVKey = this.getPlanVersionKey(old);
+      if (cur && this.getPlanVersionKey(cur) !== oldVKey) {
+        this.supersededPlanKeys.add(oldVKey);
+      }
+    }
+    this.authoritativePlansByPair = nextMap;
+
+    const active = this.timelineScheduler.getActivePlan();
+    if (active && active.authoritative) {
+      const fromDeck = this.decks[active.outgoing_deck_id];
+      const toDeck = this.decks[active.incoming_deck_id];
+      const freshRecord = nextMap.get(`${active.outgoing_track_id}::${active.incoming_track_id}`);
+      const check =
+        freshRecord && fromDeck && toDeck
+          ? this.validateAuthoritativePlanForDecks(freshRecord, fromDeck, toDeck)
+          : { valid: false, reason: 'Plan superseded or removed from active queue revision' };
+
+      const needsRebind =
+        !check.valid ||
+        (freshRecord &&
+          (freshRecord.id !== active.plan_id ||
+            (freshRecord.queue_revision ?? 1) !== (active.queue_revision ?? 1) ||
+            freshRecord.primary_technique !== active.selected_technique && Boolean(freshRecord.beatmix_ready) !== Boolean(active.beatmix_verified)));
+
+      if (!check.valid || needsRebind) {
+        this.cancelPendingTransition(check.reason || 'Superseded by updated backend queue/config revision');
+        if (fromDeck && toDeck && freshRecord && check.valid) {
+          this.schedulePlannedTransition(fromDeck.deckId, toDeck.deckId);
+        }
+      }
+    }
+  }
+
+  public setAuthoritativeBackendPlan(plan: PairwiseTransitionPlanRecord | null): void {
+    this.authoritativeContextActive = true;
+    if (!plan) return;
+    if (plan.superseded) {
+      this.supersededPlanKeys.add(this.getPlanVersionKey(plan));
+      return;
+    }
+    this.authoritativePlansByPair.set(`${plan.from_submission_id}::${plan.to_submission_id}`, plan);
+  }
+
+  public validateAuthoritativePlanForDecks(
+    record: PairwiseTransitionPlanRecord,
+    fromDeck: WebAudioDeckChain,
+    toDeck: WebAudioDeckChain
+  ): { valid: boolean; reason?: string } {
+    if (!fromDeck.buffer || !fromDeck.meta || !toDeck.buffer || !toDeck.meta) {
+      return { valid: false, reason: 'Deck audio buffer or metadata missing' };
+    }
+    if (record.superseded || this.supersededPlanKeys.has(this.getPlanVersionKey(record))) {
+      return { valid: false, reason: `Plan ${record.id} (rev ${record.queue_revision}) is marked superseded` };
+    }
+    if (!record.transition_executable || (record.status !== 'verified' && record.status !== 'fallback_required')) {
+      return { valid: false, reason: `Plan status '${record.status}' is not executable` };
+    }
+    if (
+      record.from_submission_id !== fromDeck.meta.submissionId ||
+      record.to_submission_id !== toDeck.meta.submissionId
+    ) {
+      return { valid: false, reason: 'Plan submission IDs do not match loaded decks' };
+    }
+    if (record.dj_level !== undefined && record.dj_level !== this.djLevel) {
+      return { valid: false, reason: `Plan DJ level ${record.dj_level} mismatches active level ${this.djLevel}` };
+    }
+    if (record.mood_id && record.mood_id !== this.activeMoodId) {
+      return { valid: false, reason: `Plan mood '${record.mood_id}' mismatches active mood '${this.activeMoodId}'` };
+    }
+    if (
+      record.from_audio_fingerprint &&
+      fromDeck.meta.audioFingerprint &&
+      record.from_audio_fingerprint !== fromDeck.meta.audioFingerprint
+    ) {
+      return { valid: false, reason: 'Outgoing track audio fingerprint changed' };
+    }
+    if (
+      record.to_audio_fingerprint &&
+      toDeck.meta.audioFingerprint &&
+      record.to_audio_fingerprint !== toDeck.meta.audioFingerprint
+    ) {
+      return { valid: false, reason: 'Incoming track audio fingerprint changed' };
+    }
+    if (
+      record.from_analysis_version &&
+      fromDeck.meta.analysisVersion &&
+      record.from_analysis_version !== fromDeck.meta.analysisVersion
+    ) {
+      return { valid: false, reason: 'Outgoing track analysis version changed' };
+    }
+    if (
+      record.to_analysis_version &&
+      toDeck.meta.analysisVersion &&
+      record.to_analysis_version !== toDeck.meta.analysisVersion
+    ) {
+      return { valid: false, reason: 'Incoming track analysis version changed' };
+    }
+    const maxOut = fromDeck.buffer.duration;
+    const maxIn = toDeck.buffer.duration;
+    if (record.from_cue_out_sec < 0 || record.from_cue_out_sec > maxOut + 0.5) {
+      return { valid: false, reason: `Outgoing cue ${record.from_cue_out_sec}s exceeds buffer duration ${maxOut.toFixed(1)}s` };
+    }
+    if (record.to_cue_in_sec < 0 || record.to_cue_in_sec >= maxIn - 0.5) {
+      return { valid: false, reason: `Incoming cue ${record.to_cue_in_sec}s invalid for buffer duration ${maxIn.toFixed(1)}s` };
+    }
+    return { valid: true };
+  }
+
+  private getDeckPositionSec(deck: WebAudioDeckChain, now: number): number {
+    if (deck.isPaused) return deck.pausedAtPosSec;
+    if (!deck.isPlaying) return deck.offsetSec;
+    return Math.max(0, (now - deck.startedAtCtxTime) * (deck.playbackRate || 1.0));
+  }
+
+  private emitOutcomeFromPlan(
+    plan: TransitionDecisionPlan,
+    status: TransitionOutcomeStatus,
+    extra: Partial<TransitionLifecycleOutcome> = {}
+  ): void {
+    if (!this.callbacks.onTransitionOutcome) return;
+    const outDeck = this.decks[plan.outgoing_deck_id];
+    const now = this.ctx?.currentTime ?? 0;
+    const outPos = outDeck ? this.getDeckPositionSec(outDeck, now) : null;
+    const plannedExec = plan.scheduled_execution_sec;
+    const actualExec = extra.actual_execution_sec ?? (status === 'executed' || status === 'degraded' ? outPos : null);
+    const devMs =
+      extra.timing_deviation_ms !== undefined
+        ? extra.timing_deviation_ms
+        : plannedExec !== null && actualExec !== null
+          ? Number(((actualExec - plannedExec) * 1000).toFixed(1))
+          : null;
+
+    this.callbacks.onTransitionOutcome({
+      plan_id: plan.plan_id ?? null,
+      from_submission_id: plan.outgoing_track_id,
+      to_submission_id: plan.incoming_track_id,
+      planned_technique: plan.selected_technique,
+      actual_technique: extra.actual_technique ?? plan.selected_technique,
+      planned_duration_sec: plan.duration_sec,
+      actual_duration_sec: extra.actual_duration_sec ?? plan.duration_sec,
+      planned_execution_sec: plannedExec,
+      actual_execution_sec: actualExec,
+      timing_deviation_ms: devMs,
+      beat_alignment_maintained:
+        extra.beat_alignment_maintained ??
+        (status === 'executed' && Boolean(plan.beatmix_verified) && plan.bpm_relationship !== 'no_beatmatch'),
+      vocal_phrase_cut: extra.vocal_phrase_cut ?? false,
+      interrupted: extra.interrupted ?? status === 'interrupted',
+      interruption_reason: extra.interruption_reason ?? null,
+      host_skipped: extra.host_skipped ?? false,
+      error_detail: extra.error_detail ?? null,
+      confidence: plan.confidence,
+      feedback_score: status === 'executed' ? 1.0 : status === 'degraded' ? 0.7 : status === 'scheduled' ? 0.85 : 0.3,
+      status,
+      actual_listening_sec: outDeck ? Number(outDeck.listeningSeconds.toFixed(2)) : null,
+      actual_hook_exposure_sec: outDeck ? Number(outDeck.hookExposureSec.toFixed(2)) : null,
+      min_listening_sec: plan.min_listening_sec ?? outDeck?.minListeningSec ?? 12.0,
+      min_hook_exposure_sec: plan.min_hook_exposure_sec ?? outDeck?.minHookExposureSec ?? 12.0,
+      target_window_sec: plan.target_window_sec ?? outDeck?.targetWindowSec ?? 135.0,
+      max_exposure_sec: plan.max_exposure_sec ?? outDeck?.maxExposureSec ?? 180.0,
+      selected_exit_reason:
+        status === 'interrupted'
+          ? extra.interruption_reason || 'host_interrupted'
+          : plan.selected_exit_reason || (plan.beatmix_verified ? 'authoritative_beatmix' : 'safe_fallback'),
+      max_exposure_enforced: Boolean(plan.max_exposure_enforced),
+      hook_verified: Boolean(plan.hook_verified ?? outDeck?.hookVerified),
+      beatmix_or_fallback:
+        status === 'interrupted'
+          ? 'interrupted'
+          : status === 'degraded' || status === 'failed'
+          ? 'fallback'
+          : Boolean(plan.beatmix_verified)
+          ? 'beatmix'
+          : 'fallback',
+      queue_revision: plan.queue_revision ?? this.activeQueueRevision,
+    });
   }
 
   private buildDeckDecisionInput(deck: WebAudioDeckChain): TrackDecisionInput | null {
     if (!deck.buffer || !deck.meta) return null;
     const now = this.ctx?.currentTime ?? 0;
-    const currentPosSec = deck.isPlaying ? Math.max(0, now - deck.startedAtCtxTime) : deck.offsetSec;
+    const currentPosSec = this.getDeckPositionSec(deck, now);
     const genres = (deck.meta.genreTags || []).map((g) => g.toLowerCase()).join(' ');
     const isElectronicDance = genres.includes('dance') || genres.includes('club') || genres.includes('house') || genres.includes('edm') || genres.includes('techno');
     const isAcousticBallad = genres.includes('acoustic') || genres.includes('ballad') || genres.includes('ghazal') || genres.includes('sufi');
@@ -687,6 +984,10 @@ export class FourDeckWebAudioEngine {
       durationSec: deck.buffer.duration,
       currentPosSec,
       cueInSec: deck.cueInSec,
+      maxExposureSec: deck.maxExposureSec,
+      minListeningSec: deck.minListeningSec,
+      minHookExposureSec: deck.minHookExposureSec,
+      targetWindowSec: deck.targetWindowSec,
       bpm: deck.meta.bpm ?? null,
       camelotKey: deck.meta.camelotKey ?? null,
       overallEnergy: deck.meta.overallEnergy ?? null,
@@ -701,8 +1002,9 @@ export class FourDeckWebAudioEngine {
   }
 
   /**
-   * Plans ahead using the dedicated Transition Decision Engine (WHEN, WHERE, HOW, HOW LONG, BPM relationship)
-   * without triggering audio until the scheduled musical boundary arrives on `AudioContext.currentTime`.
+   * Binds the authoritative Rust `PairwiseTransitionPlanRecord` for `(fromDeck -> toDeck)` after strict
+   * pre-execution validation (plan identity, queue revision, fingerprints, analysis version, DJ config).
+   * Falls back to local calculation ONLY when running in standalone headless test mode without backend context.
    */
   public schedulePlannedTransition(
     fromDeckId: number,
@@ -710,7 +1012,55 @@ export class FourDeckWebAudioEngine {
   ): TransitionDecisionPlan | null {
     const fromDeck = this.decks[fromDeckId];
     const toDeck = this.decks[toDeckId];
-    if (!fromDeck || !toDeck) return null;
+    if (!fromDeck || !toDeck || !fromDeck.buffer || !fromDeck.meta || !toDeck.buffer || !toDeck.meta) {
+      return null;
+    }
+
+    const pairKey = `${fromDeck.meta.submissionId}::${toDeck.meta.submissionId}`;
+    const backendRecord = this.authoritativePlansByPair.get(pairKey) || null;
+
+    if (backendRecord) {
+      const check = this.validateAuthoritativePlanForDecks(backendRecord, fromDeck, toDeck);
+      if (!check.valid) {
+        this.supersededPlanKeys.add(this.getPlanVersionKey(backendRecord));
+        this.authoritativePlansByPair.delete(pairKey);
+        this.cancelPendingTransition(check.reason || 'Stale backend plan rejected');
+        this.emitRecoveryNeeded(check.reason || 'stale_plan_rejected', fromDeckId);
+        return null;
+      }
+
+      const plan = convertBackendPairwisePlanToDecisionPlan(
+        backendRecord,
+        fromDeckId,
+        toDeckId,
+        fromDeck.buffer.duration,
+        toDeck.buffer.duration
+      );
+      this.timelineScheduler.setAuthoritativePlan(plan);
+      fromDeck.cueOutSec = plan.outgoing_mix_out_sec;
+      toDeck.cueInSec = plan.incoming_mix_in_sec;
+      toDeck.offsetSec = plan.incoming_mix_in_sec;
+      this.scheduledExecutionKey = null;
+
+      if (this.lastReportedSchedulePlanId !== `${plan.plan_id}_${plan.queue_revision}`) {
+        this.lastReportedSchedulePlanId = `${plan.plan_id}_${plan.queue_revision}`;
+        this.callbacks.onTransitionPlanned?.(plan);
+        this.emitOutcomeFromPlan(plan, 'scheduled');
+      }
+      return plan;
+    }
+
+    if (this.authoritativeContextActive) {
+      // Backend context is active, yet no valid authoritative plan exists yet for this pair:
+      // request backend replan cleanly while exposing safe fallback if near end of track.
+      const outPos = this.getDeckPositionSec(fromDeck, this.ctx?.currentTime ?? 0);
+      const remaining = Math.max(0, fromDeck.buffer.duration - outPos);
+      this.emitRecoveryNeeded('missing_authoritative_plan', fromDeckId);
+      if (remaining > 14.0) {
+        return null;
+      }
+    }
+
     const outInput = this.buildDeckDecisionInput(fromDeck);
     const inInput = this.buildDeckDecisionInput(toDeck);
     if (!outInput || !inInput) return null;
@@ -722,26 +1072,58 @@ export class FourDeckWebAudioEngine {
       recentTechniques: this.recentTechniques,
       tempoPolicy: createTempoPolicyForLevel(this.djLevel),
     });
+    if (this.authoritativeContextActive) {
+      // Emergency local fallback must never misreport beatmix verification!
+      plan.authoritative = false;
+      plan.beatmix_verified = false;
+    }
 
     if (plan.status === 'planned') {
-      // Align incoming deck cue-in to the planner's chosen musical entry point!
       toDeck.cueInSec = plan.incoming_mix_in_sec;
       toDeck.offsetSec = plan.incoming_mix_in_sec;
+      this.scheduledExecutionKey = null;
       this.callbacks.onTransitionPlanned?.(plan);
+      this.emitOutcomeFromPlan(plan, 'scheduled');
     }
     return plan;
   }
 
   /**
-   * Executes a pre-computed `TransitionDecisionPlan` cleanly through the existing 14-technique DSP graph.
+   * Executes a pre-computed `TransitionDecisionPlan` cleanly on `AudioContext.currentTime`
+   * after final pre-execution identity verification.
    */
-  public executePlannedTransition(plan: TransitionDecisionPlan): boolean {
+  public executePlannedTransition(
+    plan: TransitionDecisionPlan,
+    scheduledCtxTime?: number
+  ): boolean {
     if (plan.status !== 'planned') return false;
+    const fromDeck = this.decks[plan.outgoing_deck_id];
     const toDeck = this.decks[plan.incoming_deck_id];
-    if (!toDeck || !toDeck.buffer || !toDeck.meta) {
-      this.timelineScheduler.cancelActivePlan('Incoming deck unavailable at execution time');
+    if (!fromDeck || !fromDeck.buffer || !fromDeck.meta || !toDeck || !toDeck.buffer || !toDeck.meta) {
+      this.cancelPendingTransition('Deck unavailable at execution time');
+      this.emitOutcomeFromPlan(plan, 'failed', { error_detail: 'Deck buffer unavailable at execution time' });
       return false;
     }
+
+    if (this.authoritativeContextActive && plan.authoritative && plan.plan_id) {
+      const liveRec = this.authoritativePlansByPair.get(
+        `${fromDeck.meta.submissionId}::${toDeck.meta.submissionId}`
+      );
+      const check = liveRec
+        ? this.validateAuthoritativePlanForDecks(liveRec, fromDeck, toDeck)
+        : { valid: false, reason: 'Authoritative plan missing or invalidated before execution' };
+      if (
+        !check.valid ||
+        (liveRec &&
+          (liveRec.id !== plan.plan_id ||
+            (liveRec.queue_revision ?? 1) !== (plan.queue_revision ?? 1)))
+      ) {
+        this.cancelPendingTransition(check.reason || 'Stale plan rejected before AudioContext commit');
+        this.emitRecoveryNeeded(check.reason || 'stale_plan_rejected', fromDeck.deckId);
+        return false;
+      }
+    }
+
     toDeck.cueInSec = plan.incoming_mix_in_sec;
     toDeck.offsetSec = plan.incoming_mix_in_sec;
 
@@ -750,12 +1132,15 @@ export class FourDeckWebAudioEngine {
       plan.incoming_deck_id,
       plan.duration_sec,
       plan.selected_technique,
-      plan
+      plan,
+      scheduledCtxTime
     );
     if (ok) {
       this.recentTechniques.unshift(plan.selected_technique);
       if (this.recentTechniques.length > 12) this.recentTechniques.length = 12;
       this.timelineScheduler.markExecuted();
+    } else {
+      this.emitOutcomeFromPlan(plan, 'failed', { error_detail: 'WebAudio transition commit failed' });
     }
     return ok;
   }
@@ -883,6 +1268,12 @@ export class FourDeckWebAudioEngine {
     deck.offsetSec = plan.cueInSec;
     deck.sectionLabel = plan.sectionLabel;
     deck.sectionFallbackUsed = plan.fallbackUsed;
+    deck.verifiedHookWindows = plan.verifiedHookWindows ?? extractVerifiedHookWindows(meta.sections, meta.timingProfile ?? null, decoded.duration);
+    deck.hookVerified = Boolean(plan.hookVerified);
+    deck.minListeningSec = plan.minListeningSec ?? 12.0;
+    deck.minHookExposureSec = plan.minHookExposureSec ?? 12.0;
+    deck.targetWindowSec = plan.targetWindowSec ?? 135.0;
+    deck.maxExposureSec = plan.maxExposureSec ?? 180.0;
     deck.intraTrackJump = plan.intraTrackJump;
     deck.intraJumpExecuted = false;
     deck.preloadSignaled = false;
@@ -938,7 +1329,8 @@ export class FourDeckWebAudioEngine {
     deckId: number,
     playbackRate: number = 1.0,
     initialCrossfadeGain?: number,
-    startOffsetSec?: number
+    startOffsetSec?: number,
+    startAtCtxTime?: number
   ): boolean {
     if (!this.ctx || deckId < 0 || deckId >= this.decks.length) return false;
     const deck = this.decks[deckId];
@@ -954,10 +1346,10 @@ export class FourDeckWebAudioEngine {
         deck.sourceNode.onended = null;
         deck.sourceNode.stop();
         deck.sourceNode.disconnect();
-      } catch {}
+      } catch { }
     }
 
-    const now = this.ctx.currentTime;
+    const now = startAtCtxTime !== undefined ? Math.max(this.ctx.currentTime, startAtCtxTime) : this.ctx.currentTime;
     this.resetDeckDsp(deck, now);
 
     const otherPlaying = this.decks.some((d) => d.deckId !== deckId && d.isPlaying);
@@ -973,14 +1365,18 @@ export class FourDeckWebAudioEngine {
         startOffsetSec !== undefined ? startOffsetSec : deck.offsetSec
       )
     );
+    const cleanRate = Math.max(0.5, Math.min(2.0, playbackRate || 1.0));
     deck.offsetSec = effectiveOffset;
+    deck.playbackRate = cleanRate;
+    deck.isPaused = false;
+    deck.pausedAtPosSec = 0;
     deck.listeningSeconds = 0;
     deck.hookExposureSec = 0;
     deck.lastTickCtxTime = now;
 
     const src = this.ctx.createBufferSource();
     src.buffer = deck.buffer;
-    src.playbackRate.setValueAtTime(playbackRate, now);
+    src.playbackRate.setValueAtTime(cleanRate, now);
     src.connect(deck.channelGain);
 
     const finishedSubmissionId = deck.meta.submissionId;
@@ -992,6 +1388,7 @@ export class FourDeckWebAudioEngine {
           deck.cleanupTimer = null;
         }
         deck.isPlaying = false;
+        deck.isPaused = false;
         deck.isLayering = false;
         deck.sourceNode = null;
         deck.buffer = null;
@@ -1009,12 +1406,82 @@ export class FourDeckWebAudioEngine {
 
     src.start(now, effectiveOffset);
     deck.sourceNode = src;
-    deck.startedAtCtxTime = now - effectiveOffset;
+    deck.startedAtCtxTime = now - effectiveOffset / cleanRate;
     deck.isPlaying = true;
     deck.preloadSignaled = false;
     deck.transitionTriggered = false;
     this.ensureClockMonitor();
     this.emitSnapshots();
+    return true;
+  }
+
+  /** Explicit pause recovery: preserves AudioContext position and cancels any active pending transition. */
+  public pauseDeck(deckId: number): boolean {
+    if (!this.ctx || deckId < 0 || deckId >= this.decks.length) return false;
+    const deck = this.decks[deckId];
+    if (!deck.isPlaying || deck.isPaused) return false;
+
+    const pos = this.getDeckPositionSec(deck, this.ctx.currentTime);
+    if (deck.sourceNode) {
+      try {
+        deck.sourceNode.onended = null;
+        deck.sourceNode.stop();
+        deck.sourceNode.disconnect();
+      } catch { }
+      deck.sourceNode = null;
+    }
+    deck.pausedAtPosSec = pos;
+    deck.offsetSec = pos;
+    deck.isPaused = true;
+    deck.isPlaying = false;
+    deck.transitionTriggered = false;
+    this.cancelPendingTransition('deck_paused');
+    this.emitSnapshots();
+    this.maybeStopClockMonitor();
+    return true;
+  }
+
+  /** Explicit resume recovery: restarts playback from exact paused position and requests fresh plan verification. */
+  public resumeDeck(deckId: number): boolean {
+    if (!this.ctx || deckId < 0 || deckId >= this.decks.length) return false;
+    const deck = this.decks[deckId];
+    if (!deck.buffer || !deck.meta || !deck.isPaused) return false;
+    const ok = this.startDeck(deckId, deck.playbackRate || 1.0, 1.0, deck.pausedAtPosSec);
+    if (ok) {
+      this.callbacks.onTransitionRecoveryNeeded?.('deck_resumed', deckId);
+    }
+    return ok;
+  }
+
+  /** Explicit seek recovery: moves audio cursor safely on AudioContext clock and invalidates pre-seek transition cues. */
+  public seekDeck(deckId: number, positionSec: number): boolean {
+    if (!this.ctx || deckId < 0 || deckId >= this.decks.length) return false;
+    const deck = this.decks[deckId];
+    if (!deck.buffer || !deck.meta) return false;
+    const clampedPos = Math.max(0, Math.min(deck.buffer.duration - 0.8, positionSec));
+    this.cancelPendingTransition('host_seek');
+    if (deck.isPaused) {
+      deck.pausedAtPosSec = clampedPos;
+      deck.offsetSec = clampedPos;
+      this.emitSnapshots();
+      this.callbacks.onTransitionRecoveryNeeded?.('host_seek', deckId);
+      return true;
+    }
+    const gainVal = deck.crossfadeGain.gain.value || 1.0;
+    const ok = this.startDeck(deckId, deck.playbackRate || 1.0, gainVal, clampedPos);
+    if (ok) {
+      this.callbacks.onTransitionRecoveryNeeded?.('host_seek', deckId);
+    }
+    return ok;
+  }
+
+  /** Explicit host skip recovery: cancels pending transition with `host_skipped` telemetry and stops outgoing deck cleanly. */
+  public skipDeck(deckId: number): boolean {
+    if (deckId < 0 || deckId >= this.decks.length) return false;
+    const deck = this.decks[deckId];
+    if (!deck.buffer || !deck.meta) return false;
+    this.cancelPendingTransition('host_skipped');
+    this.stopDeck(deckId, false);
     return true;
   }
 
@@ -1032,7 +1499,7 @@ export class FourDeckWebAudioEngine {
         deck.sourceNode.onended = null;
         deck.sourceNode.stop();
         deck.sourceNode.disconnect();
-      } catch {}
+      } catch { }
       deck.sourceNode = null;
     }
     if (this.ctx) {
@@ -1067,7 +1534,8 @@ export class FourDeckWebAudioEngine {
     toDeckId: number,
     durationSec: number,
     requestedStyle: TransitionStyle,
-    plan?: TransitionDecisionPlan
+    plan?: TransitionDecisionPlan,
+    scheduledCtxTime?: number
   ): boolean {
     if (!this.ctx) return false;
     const fromDeck = this.decks[fromDeckId];
@@ -1083,11 +1551,13 @@ export class FourDeckWebAudioEngine {
       plan ? plan.selected_technique : requestedStyle
     );
     const technique = plan ? plan.selected_technique : resolved.technique;
-    const fallbackUsed = plan ? plan.bpm_relationship === 'no_beatmatch' : resolved.fallbackUsed;
+    const fallbackUsed = plan ? !Boolean(plan.beatmix_verified) || plan.bpm_relationship === 'no_beatmatch' : resolved.fallbackUsed;
     const reason = plan ? plan.reasons.join(' | ') : resolved.reason;
     const tempoRatio = plan ? plan.incoming_playback_rate : resolved.tempoRatio;
 
-    const now = this.ctx.currentTime;
+    const now = scheduledCtxTime !== undefined
+      ? Math.max(this.ctx.currentTime + 0.005, scheduledCtxTime)
+      : this.ctx.currentTime;
     const refBpm = plan?.current_bpm || fromDeck.meta?.bpm || toDeck.meta?.bpm || 124;
     const beatSec = Math.max(0.3, Math.min(0.85, 60 / refBpm));
 
@@ -1108,9 +1578,9 @@ export class FourDeckWebAudioEngine {
     const bassSwapFrac = plan?.eq_bass_handover_schedule?.bass_swap_at_frac ?? 0.5;
     const mid = now + dur * bassSwapFrac;
 
-    // Atomically start incoming deck at gain 0.0 and its planned phrase-aligned cueInSec (zero click/pop!)
+    // Atomically start incoming deck at gain 0.0 and exact AudioContext scheduled time + cueInSec (zero click/pop!)
     if (!toDeck.isPlaying) {
-      this.startDeck(toDeckId, tempoRatio, 0.0, toDeck.cueInSec);
+      this.startDeck(toDeckId, tempoRatio, 0.0, toDeck.cueInSec, now);
     }
     fromDeck.transitionTriggered = true;
 
@@ -1549,6 +2019,12 @@ export class FourDeckWebAudioEngine {
     const gainMatchDb =
       this.djLevel >= 2 ? Number((20 * Math.log10(toDeck.rmsGainFactor)).toFixed(1)) : 0;
 
+    const actualExecutionSec = Number(this.getDeckPositionSec(fromDeck, now).toFixed(3));
+    const plannedExecutionSec = plan?.scheduled_execution_sec ?? actualExecutionSec;
+    const timingDeviationMs = Number(((actualExecutionSec - plannedExecutionSec) * 1000).toFixed(1));
+    const beatmixVerified = Boolean(plan?.authoritative && plan?.beatmix_verified && !fallbackUsed);
+    const outcomeStatus: TransitionOutcomeStatus = beatmixVerified ? 'executed' : 'degraded';
+
     const execution: DjTechniqueExecutionRecord = {
       id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       timestamp: Date.now(),
@@ -1570,11 +2046,31 @@ export class FourDeckWebAudioEngine {
       cueInSec: toDeck.cueInSec,
       cueOutSec: toDeck.cueOutSec,
       layeredDeckId: layeredDeck ? layeredDeck.deckId : null,
+      planId: plan?.plan_id,
+      queueRevision: plan?.queue_revision,
+      beatmixVerified,
+      plannedExecutionSec,
+      actualExecutionSec,
+      timingDeviationMs,
+      outcomeStatus,
+      selectedExitReason: plan?.selected_exit_reason || (beatmixVerified ? 'authoritative_beatmix' : 'safe_fallback'),
+      maxExposureEnforced: Boolean(plan?.max_exposure_enforced),
+      hookVerified: Boolean(plan?.hook_verified ?? fromDeck.hookVerified),
+      beatmixOrFallback: outcomeStatus === 'executed' && beatmixVerified ? 'beatmix' : 'fallback',
     };
 
     this.callbacks.onTechniqueExecuted?.(execution);
 
     if (fromDeck.meta) {
+      if (plan) {
+        this.emitOutcomeFromPlan(plan, outcomeStatus, {
+          actual_technique: technique,
+          actual_duration_sec: Number(dur.toFixed(2)),
+          actual_execution_sec: actualExecutionSec,
+          timing_deviation_ms: timingDeviationMs,
+          beat_alignment_maintained: beatmixVerified,
+        });
+      }
       this.callbacks.onTransitionStarted?.(
         fromDeckId,
         fromDeck.meta.submissionId,
@@ -1630,7 +2126,7 @@ export class FourDeckWebAudioEngine {
     try {
       oldSrc.onended = null;
       oldSrc.stop(now + 0.045);
-    } catch {}
+    } catch { }
 
     newSrc.start(now + 0.045, jump.toSec);
     deck.sourceNode = newSrc;
@@ -1671,106 +2167,155 @@ export class FourDeckWebAudioEngine {
     }
     if (this.clockMonitorId) return;
     this.clockMonitorId = setInterval(() => {
-      if (!this.ctx) return;
-      const now = this.ctx.currentTime;
-      let anyPlaying = false;
+      this.processClockTick();
+    }, 100);
+  }
 
-      for (const deck of this.decks) {
-        if (!deck.isPlaying || !deck.buffer || !deck.meta || deck.isLayering) continue;
-        anyPlaying = true;
-        const pos = Math.max(0, now - deck.startedAtCtxTime);
-        const dt = deck.lastTickCtxTime > 0 ? Math.max(0, Math.min(1.0, now - deck.lastTickCtxTime)) : 0.25;
-        deck.lastTickCtxTime = now;
-        deck.listeningSeconds = (deck.listeningSeconds || 0) + dt;
+  /**
+   * Advances deck telemetry & executes sample-accurate AudioContext.currentTime lookahead transitions.
+   * Exposed publicly so both the browser interval monitor and deterministic offline tests execute the exact same clock path.
+   */
+  public processClockTick(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    let anyPlaying = false;
 
-        // Track hook exposure separately
-        const timingProf = deck.meta.timingProfile;
-        const hooks = timingProf?.hook_candidates || [];
-        const isInsideHook = hooks.some((h) => pos >= ((h.audio_start_ms || h.entry_cue_ms || 0) / 1000) && pos <= ((h.audio_end_ms || h.exit_cue_ms || 0) / 1000))
-          || (deck.meta.sections || []).some((s: any) => ['chorus', 'hook', 'drop', 'peak'].includes(s.section_type) && pos >= (s.start_ms / 1000) && pos <= (s.end_ms / 1000));
-        if (isInsideHook) {
-          deck.hookExposureSec = (deck.hookExposureSec || 0) + dt;
+    for (const deck of this.decks) {
+      if (!deck.isPlaying || !deck.buffer || !deck.meta || deck.isLayering) continue;
+      anyPlaying = true;
+      const pos = this.getDeckPositionSec(deck, now);
+      const realDt = deck.lastTickCtxTime > 0 ? Math.max(0, now - deck.lastTickCtxTime) : 0.1;
+      const prevPos = Math.max(0, pos - realDt * (deck.playbackRate || 1.0));
+      deck.lastTickCtxTime = now;
+      deck.listeningSeconds = (deck.listeningSeconds || 0) + realDt;
+
+      // Track meaningful hook exposure strictly from real playback interval [prevPos, pos] inside verified hook boundaries
+      if (deck.verifiedHookWindows.length > 0 && pos > prevPos) {
+        const hookDt = calculateCumulativeHookExposureSec(deck.verifiedHookWindows, prevPos, pos);
+        if (hookDt > 0) {
+          deck.hookExposureSec = (deck.hookExposureSec || 0) + hookDt;
         }
+      }
 
-        const targetExit = deck.cueOutSec > deck.cueInSec + 6 ? deck.cueOutSec : deck.buffer.duration;
-        const remaining = Math.max(0, targetExit - pos);
+      const hardCapExit = Math.min(deck.buffer.duration, deck.cueInSec + deck.maxExposureSec);
+      const targetExit =
+        deck.cueOutSec > deck.cueInSec + 6
+          ? Math.min(hardCapExit, deck.cueOutSec)
+          : hardCapExit;
+      const remaining = Math.max(0, targetExit - pos);
 
-        // Execute planned Level 3–4 intra-track section jump at breakdown boundary
-        if (
-          this.djLevel >= 3 &&
-          deck.intraTrackJump &&
-          !deck.intraJumpExecuted &&
-          !deck.transitionTriggered &&
-          pos >= deck.intraTrackJump.fromSec
-        ) {
-          this.triggerIntraTrackSectionJump(deck);
-          continue;
-        }
+      // Execute planned Level 3–4 intra-track section jump at breakdown boundary
+      if (
+        this.djLevel >= 3 &&
+        deck.intraTrackJump &&
+        !deck.intraJumpExecuted &&
+        !deck.transitionTriggered &&
+        pos >= deck.intraTrackJump.fromSec
+      ) {
+        this.triggerIntraTrackSectionJump(deck);
+        continue;
+      }
 
-        const preloadThreshold = Math.min(90, Math.max(30, (targetExit - deck.cueInSec) * 0.60));
-        if (!deck.preloadSignaled && remaining <= preloadThreshold) {
-          deck.preloadSignaled = true;
-          this.callbacks.onPreloadWindow?.(deck.deckId, deck.meta.submissionId);
-        }
+      const preloadThreshold = Math.min(90, Math.max(30, (targetExit - deck.cueInSec) * 0.60));
+      if (!deck.preloadSignaled && remaining <= preloadThreshold) {
+        deck.preloadSignaled = true;
+        this.callbacks.onPreloadWindow?.(deck.deckId, deck.meta.submissionId);
+      }
 
-        if (!deck.transitionTriggered) {
-          const prepared = this.decks.find(
-            (d) =>
-              d.deckId !== deck.deckId &&
-              !d.isPlaying &&
-              !d.isLayering &&
-              d.buffer !== null &&
-              d.meta !== null
-          );
-          if (prepared) {
-            // Musical Transition Timeline Scheduler: plan ahead, wait for exact beat/phrase boundary,
-            // and replan cleanly if preparation finished late past a phrase boundary!
-            let activePlan = this.timelineScheduler.getActivePlan();
-            if (
-              !activePlan ||
-              activePlan.outgoing_deck_id !== deck.deckId ||
-              activePlan.incoming_deck_id !== prepared.deckId
-            ) {
-              activePlan = this.schedulePlannedTransition(deck.deckId, prepared.deckId);
-            }
-
-            if (activePlan && activePlan.status === 'planned') {
-              const tick = this.timelineScheduler.evaluateClockTick(pos, deck.buffer.duration);
-              if (tick === 'replan_needed') {
-                this.schedulePlannedTransition(deck.deckId, prepared.deckId);
-              } else if (tick === 'execute') {
-                this.executePlannedTransition(activePlan);
-              }
-            } else if (remaining <= 10.0 && remaining >= 1.0 && (pos >= 10.0 || deck.buffer.duration <= 12.0)) {
-              // Automatic mix-out controller:
-              // Outgoing track is nearing end (<= 10s remaining) and no transition executed yet.
-              // Execute an intentional musical handover rather than playing indefinitely into silence!
-              const fallbackTechnique: DjTechniqueId =
-                this.djLevel === 1 ? 'eq3_handover' : 'filter_sweep_drop';
-              const handoverDur = Math.max(1.5, Math.min(4.5, remaining - 0.4));
-              this.triggerAutomatedTransition(
-                deck.deckId,
-                prepared.deckId,
-                handoverDur,
-                fallbackTechnique
-              );
-            }
-          } else if (remaining <= 2.2 && !deck.transitionTriggered) {
-            // Clean fade-out safeguard when no incoming track is available, preventing click/hang
-            deck.transitionTriggered = true;
-            const t = this.ctx.currentTime;
-            deck.crossfadeGain.gain.setValueAtTime(deck.crossfadeGain.gain.value, t);
-            deck.crossfadeGain.gain.linearRampToValueAtTime(0.0, t + Math.max(0.5, remaining - 0.2));
+      if (!deck.transitionTriggered) {
+        const prepared = this.decks.find(
+          (d) =>
+            d.deckId !== deck.deckId &&
+            !d.isPlaying &&
+            !d.isPaused &&
+            !d.isLayering &&
+            d.buffer !== null &&
+            d.meta !== null
+        );
+        if (prepared) {
+          let activePlan = this.timelineScheduler.getActivePlan();
+          if (
+            !activePlan ||
+            activePlan.outgoing_deck_id !== deck.deckId ||
+            activePlan.incoming_deck_id !== prepared.deckId
+          ) {
+            activePlan = this.schedulePlannedTransition(deck.deckId, prepared.deckId);
           }
+
+          if (activePlan && activePlan.status === 'planned') {
+            const tick = this.timelineScheduler.evaluateClockTick(pos, deck.buffer.duration, {
+              listeningSeconds: deck.listeningSeconds,
+              hookExposureSec: deck.hookExposureSec,
+              cueInSec: deck.cueInSec,
+            });
+            if (tick === 'replan_needed') {
+              // Past planned boundary (>1.5s) OR approached 180s hard cap / hook hold: request backend replan first, else safe fallback
+              const prevExecSec = activePlan.scheduled_execution_sec;
+              const prevPlanId = activePlan.plan_id;
+              const hitHardCap =
+                deck.listeningSeconds >= deck.maxExposureSec - 1.2 || pos >= hardCapExit - 0.65;
+              this.emitOutcomeFromPlan(activePlan, 'degraded', {
+                interruption_reason: hitHardCap
+                  ? 'hard_max_exposure_fallback'
+                  : 'boundary_missed_replan_or_fallback',
+              });
+              this.emitRecoveryNeeded(hitHardCap ? 'hard_max_exposure_replan' : 'boundary_missed_replan', deck.deckId);
+              const candidateReplan = this.schedulePlannedTransition(deck.deckId, prepared.deckId);
+              const hasFresherBackendPlan =
+                candidateReplan &&
+                (candidateReplan.plan_id !== prevPlanId ||
+                  candidateReplan.scheduled_execution_sec > Math.max(pos - 0.5, prevExecSec + 0.25)) &&
+                candidateReplan.scheduled_execution_sec <= hardCapExit;
+              if (!hasFresherBackendPlan) {
+                const degraded = this.timelineScheduler.degradeActivePlanToFallback(
+                  pos,
+                  Math.min(deck.buffer.duration, hardCapExit),
+                  hitHardCap
+                    ? 'Hard maximum exposure cap reached; enforcing safe fallback'
+                    : 'Missed planned boundary; falling back to safe phrase cut'
+                );
+                if (degraded) {
+                  const fallbackCtxTime = Math.max(now + 0.015, deck.startedAtCtxTime + degraded.scheduled_execution_sec / (deck.playbackRate || 1.0));
+                  this.executePlannedTransition(degraded, fallbackCtxTime);
+                }
+              }
+            } else if (tick === 'schedule_lookahead' || tick === 'execute') {
+              const execKey = `${activePlan.plan_id || 'local'}_${activePlan.queue_revision || 0}_${deck.deckId}_${prepared.deckId}`;
+              if (this.scheduledExecutionKey !== execKey) {
+                this.scheduledExecutionKey = execKey;
+                const exactCtxTime = Math.max(
+                  now + 0.015,
+                  deck.startedAtCtxTime + activePlan.scheduled_execution_sec / (deck.playbackRate || 1.0)
+                );
+                this.executePlannedTransition(activePlan, exactCtxTime);
+              }
+            }
+          } else if (remaining <= 10.0 && remaining >= 1.0 && (pos >= 10.0 || deck.buffer.duration <= 12.0)) {
+            const fallbackTechnique: DjTechniqueId = 'safe_quick_cut';
+            const handoverDur = Math.max(0.4, Math.min(2.5, remaining - 0.3));
+            this.triggerAutomatedTransition(
+              deck.deckId,
+              prepared.deckId,
+              handoverDur,
+              fallbackTechnique,
+              undefined,
+              now + 0.02
+            );
+          }
+        } else if (remaining <= 2.2 && !deck.transitionTriggered) {
+          deck.transitionTriggered = true;
+          const t = this.ctx.currentTime;
+          deck.crossfadeGain.gain.setValueAtTime(deck.crossfadeGain.gain.value, t);
+          deck.crossfadeGain.gain.linearRampToValueAtTime(0.0, t + Math.max(0.5, remaining - 0.2));
         }
       }
+    }
 
-      if (anyPlaying) {
-        this.emitSnapshots();
-      } else {
-        this.maybeStopClockMonitor();
-      }
-    }, 250);
+    if (anyPlaying) {
+      this.emitSnapshots();
+    } else {
+      this.maybeStopClockMonitor();
+    }
   }
 
   private maybeStopClockMonitor(): void {
@@ -1883,7 +2428,7 @@ export class FourDeckWebAudioEngine {
       artist: d.meta?.artist ?? null,
       isLoaded: d.buffer !== null,
       isPlaying: d.isPlaying,
-      positionSec: d.isPlaying ? Math.max(0, now - d.startedAtCtxTime) : d.offsetSec,
+      positionSec: this.getDeckPositionSec(d, now),
       durationSec: d.buffer ? d.buffer.duration : 0,
       bpm: d.meta?.bpm ?? null,
       camelotKey: d.meta?.camelotKey ?? null,

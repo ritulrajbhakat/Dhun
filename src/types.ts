@@ -233,7 +233,17 @@ export interface RejectedTechniqueAlternative {
 }
 
 export interface TransitionDecisionPlan {
-  status: 'planned' | 'rejected' | 'deferred' | 'cancelled' | 'executed' | string;
+  plan_id?: string;
+  queue_revision?: number;
+  from_audio_fingerprint?: string;
+  to_audio_fingerprint?: string;
+  from_analysis_version?: number;
+  to_analysis_version?: number;
+  beatmix_verified?: boolean;
+  fallback_ready?: boolean;
+  authoritative?: boolean;
+  fallback_technique?: string | null;
+  status: 'planned' | 'rejected' | 'deferred' | 'cancelled' | 'executed' | 'scheduled' | 'interrupted' | 'degraded' | 'failed' | string;
   outgoing_track_id: string;
   outgoing_deck_id: number;
   incoming_track_id: string;
@@ -277,6 +287,14 @@ export interface TransitionDecisionPlan {
   reasons: string[];
   rejected_alternatives: RejectedTechniqueAlternative[];
   rejection_reason?: string | null;
+  // Stage 5 Independent Exposure Window Telemetry:
+  min_listening_sec?: number;
+  min_hook_exposure_sec?: number;
+  target_window_sec?: number;
+  max_exposure_sec?: number;
+  hook_verified?: boolean;
+  selected_exit_reason?: string;
+  max_exposure_enforced?: boolean;
 }
 
 export interface DjTechniqueExecutionRecord {
@@ -298,6 +316,17 @@ export interface DjTechniqueExecutionRecord {
   cueInSec?: number;
   cueOutSec?: number;
   layeredDeckId?: number | null;
+  planId?: string;
+  queueRevision?: number;
+  beatmixVerified?: boolean;
+  plannedExecutionSec?: number;
+  actualExecutionSec?: number;
+  timingDeviationMs?: number;
+  outcomeStatus?: TransitionOutcomeStatus;
+  selectedExitReason?: string;
+  maxExposureEnforced?: boolean;
+  hookVerified?: boolean;
+  beatmixOrFallback?: 'beatmix' | 'fallback' | 'interrupted';
 }
 
 export interface MoodProfile {
@@ -344,6 +373,7 @@ export interface LocalPartyRoom {
   attendee_count?: number;
   target_cache_capacity?: number;
   music_style?: string | null;
+  queue_revision?: number;
 }
 
 export interface LocalRoomSubmission {
@@ -395,7 +425,24 @@ export interface RollingQueueSnapshot {
   upcoming_2?: LocalRoomSubmission | null;
   mutable_queue: LocalRoomSubmission[];
   total_playable_remaining_sec: number;
+  queue_revision?: number;
+  adjacent_plans?: PairwiseTransitionPlanRecord[];
 }
+
+export type PairwisePlanStatus =
+  | 'not_started'
+  | 'analysing'
+  | 'planned'
+  | 'verified'
+  | 'fallback_required'
+  | 'failed';
+
+export type TransitionOutcomeStatus =
+  | 'scheduled'
+  | 'executed'
+  | 'interrupted'
+  | 'degraded'
+  | 'failed';
 
 export interface PairwiseTransitionPlanRecord {
   id: string;
@@ -418,6 +465,39 @@ export interface PairwiseTransitionPlanRecord {
   confidence: number;
   is_safe_beatmix: boolean;
   fallback_technique?: string | null;
+  status?: PairwisePlanStatus;
+  beatmix_ready?: boolean;
+  fallback_ready?: boolean;
+  transition_executable?: boolean;
+  from_audio_fingerprint?: string;
+  to_audio_fingerprint?: string;
+  from_analysis_version?: number;
+  to_analysis_version?: number;
+  dj_level?: number;
+  mood_id?: string;
+  queue_revision?: number;
+  superseded?: boolean;
+  incoming_playback_rate?: number;
+  outgoing_target_rate?: number;
+  beat_alignment_offset_sec?: number;
+  scheduled_execution_sec?: number;
+  bpm_relationship?: BpmRelationshipType | string;
+  current_bpm?: number | null;
+  incoming_bpm?: number | null;
+  outgoing_section_type?: string;
+  incoming_section_type?: string;
+  vocal_overlap_policy?: string;
+  vocal_handover_type?: string;
+  duration_beats?: number;
+  eq_bass_handover_schedule_json?: string;
+  from_cue_in_sec?: number;
+  min_listening_sec?: number;
+  min_hook_exposure_sec?: number;
+  target_window_sec?: number;
+  max_exposure_sec?: number;
+  hook_verified?: boolean;
+  selected_exit_reason?: string;
+  max_exposure_enforced?: boolean;
   created_at: number;
 }
 
@@ -438,7 +518,54 @@ export interface TransitionOutcomeRecord {
   error_detail?: string | null;
   confidence: number;
   feedback_score: number;
+  status?: TransitionOutcomeStatus;
+  planned_execution_sec?: number | null;
+  actual_execution_sec?: number | null;
+  timing_deviation_ms?: number | null;
+  actual_listening_sec?: number | null;
+  actual_hook_exposure_sec?: number | null;
+  min_listening_sec?: number;
+  min_hook_exposure_sec?: number;
+  target_window_sec?: number;
+  max_exposure_sec?: number;
+  selected_exit_reason?: string;
+  max_exposure_enforced?: boolean;
+  hook_verified?: boolean;
+  beatmix_or_fallback?: 'beatmix' | 'fallback' | 'interrupted' | string;
   created_at: number;
+}
+
+export interface TransitionLifecycleOutcome {
+  plan_id?: string | null;
+  from_submission_id: string;
+  to_submission_id: string;
+  planned_technique: string;
+  actual_technique: string;
+  planned_duration_sec: number;
+  actual_duration_sec: number;
+  planned_execution_sec: number | null;
+  actual_execution_sec: number | null;
+  timing_deviation_ms: number | null;
+  beat_alignment_maintained: boolean;
+  vocal_phrase_cut: boolean;
+  interrupted: boolean;
+  interruption_reason: string | null;
+  host_skipped: boolean;
+  error_detail: string | null;
+  confidence: number;
+  feedback_score: number;
+  status: TransitionOutcomeStatus;
+  actual_listening_sec?: number | null;
+  actual_hook_exposure_sec?: number | null;
+  min_listening_sec?: number;
+  min_hook_exposure_sec?: number;
+  target_window_sec?: number;
+  max_exposure_sec?: number;
+  selected_exit_reason?: string;
+  max_exposure_enforced?: boolean;
+  hook_verified?: boolean;
+  beatmix_or_fallback?: 'beatmix' | 'fallback' | 'interrupted';
+  queue_revision?: number | null;
 }
 
 export interface PlayableCandidateSummary {
@@ -469,6 +596,9 @@ export interface RoomReadinessResponse {
   audio_files_verified?: boolean;
   dsp_analysis_verified?: boolean;
   transition_plans_verified?: boolean;
+  beatmix_ready?: boolean;
+  fallback_ready?: boolean;
+  transition_executable?: boolean;
   real_progress_pct?: number;
   real_stage_label?: string;
   candidate_pool_size: number;
@@ -499,6 +629,8 @@ export interface PlayableCandidatePointer {
   genre_tags?: string[];
   sections?: TrackSectionMarker[];
   timing_profile?: TrackTimingProfile | null;
+  audio_fingerprint?: string | null;
+  analysis_version?: number | null;
 }
 
 export interface LocalTempCacheStats {
@@ -538,6 +670,25 @@ export interface CreateLocalRoomResponse {
   lan_notice: string | null;
 }
 
+export interface TrackAnalysisDiagnostic {
+  submission_id: string;
+  song_id: string | null;
+  title: string;
+  artist: string;
+  bpm: number | null;
+  bpm_confidence: number;
+  beatgrid_confidence: number;
+  beatgrid_validation_tier: 'predicted' | 'audio_validated' | 'verified_bar_structure' | string;
+  median_residual_ms: number;
+  p90_residual_ms: number;
+  drift_stability_score: number;
+  onset_agreement_score: number;
+  hook_verified: boolean;
+  hook_count: number;
+  acquisition_status: string;
+  dj_status: string;
+}
+
 export interface HostRoomDashboardResponse {
   room: LocalPartyRoom;
   dj_level_name: string;
@@ -552,6 +703,10 @@ export interface HostRoomDashboardResponse {
   pending_intake_jobs?: number;
   next_playable_candidate: PlayableCandidatePointer | null;
   transition_plan?: TransitionDecisionPlan | null;
+  authoritative_plan?: PairwiseTransitionPlanRecord | null;
+  active_adjacent_plans?: PairwiseTransitionPlanRecord[];
+  recent_transition_outcomes?: TransitionOutcomeRecord[];
+  track_analysis_diagnostics?: TrackAnalysisDiagnostic[];
   transition_style: string;
   cache_stats: LocalTempCacheStats;
   sync_overview: SyncStatusOverview;

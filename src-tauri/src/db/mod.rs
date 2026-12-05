@@ -1065,13 +1065,14 @@ impl Database {
             "INSERT INTO local_party_rooms (
                 room_id, room_code, party_name, status, dj_level, primary_mood_id, secondary_mood_id,
                 host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at,
-                party_size, attendee_count, target_cache_capacity, music_style
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                party_size, attendee_count, target_cache_capacity, music_style, queue_revision
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 room.room_id, room.room_code, room.party_name, room.status, room.dj_level,
                 room.primary_mood_id, room.secondary_mood_id, room.host_token_hash,
                 room.room_access_token_hash, room.created_at, room.started_at, room.closed_at, room.updated_at,
-                room.party_size, room.attendee_count, room.target_cache_capacity, room.music_style
+                room.party_size, room.attendee_count, room.target_cache_capacity, room.music_style,
+                room.queue_revision.max(1)
             ],
         )?;
         Ok(())
@@ -1096,6 +1097,7 @@ impl Database {
             attendee_count: row.get(14).unwrap_or(1),
             target_cache_capacity: row.get(15).unwrap_or(25),
             music_style: row.get(16).ok(),
+            queue_revision: row.get(17).unwrap_or(1).max(1),
         })
     }
 
@@ -1104,7 +1106,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT room_id, room_code, party_name, status, dj_level, primary_mood_id, secondary_mood_id,
                     host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at,
-                    party_size, attendee_count, target_cache_capacity, music_style
+                    party_size, attendee_count, target_cache_capacity, music_style, queue_revision
              FROM local_party_rooms WHERE room_id = ?1"
         )?;
         let mut rows = stmt.query_map(params![room_id], Self::map_local_party_room)?;
@@ -1120,7 +1122,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT room_id, room_code, party_name, status, dj_level, primary_mood_id, secondary_mood_id,
                     host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at,
-                    party_size, attendee_count, target_cache_capacity, music_style
+                    party_size, attendee_count, target_cache_capacity, music_style, queue_revision
              FROM local_party_rooms WHERE UPPER(room_code) = UPPER(?1)"
         )?;
         let mut rows = stmt.query_map(params![room_code], Self::map_local_party_room)?;
@@ -1136,7 +1138,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT room_id, room_code, party_name, status, dj_level, primary_mood_id, secondary_mood_id,
                     host_token_hash, room_access_token_hash, created_at, started_at, closed_at, updated_at,
-                    party_size, attendee_count, target_cache_capacity, music_style
+                    party_size, attendee_count, target_cache_capacity, music_style, queue_revision
              FROM local_party_rooms WHERE status != 'closed'"
         )?;
         let rows = stmt.query_map([], Self::map_local_party_room)?;
@@ -1145,6 +1147,37 @@ impl Database {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Monotonically increments a room's `queue_revision` on queue order, veto, playback transition,
+    /// intake completion, or room configuration mutations, and returns the new revision.
+    pub fn increment_room_queue_revision(&self, room_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE local_party_rooms SET queue_revision = COALESCE(queue_revision, 1) + 1, updated_at = ?1 WHERE room_id = ?2",
+            params![now, room_id],
+        )?;
+        let rev: i64 = conn
+            .query_row(
+                "SELECT COALESCE(queue_revision, 1) FROM local_party_rooms WHERE room_id = ?1",
+                params![room_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(1);
+        Ok(rev)
+    }
+
+    /// Reads the stored analysis_version from global_song_catalogue for plan identity binding.
+    pub fn get_song_analysis_version(&self, song_id: &str) -> i32 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COALESCE(analysis_version, 0) FROM global_song_catalogue WHERE song_id = ?1 LIMIT 1",
+            params![song_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
     }
 
     pub fn update_local_room_status(&self, room_id: &str, status: &str, ts: i64) -> Result<()> {
@@ -1494,18 +1527,100 @@ impl Database {
         Ok(())
     }
 
-    /// Inserts or replaces a precalculated pairwise transition plan.
-    pub fn save_pairwise_transition_plan(&self, plan: &PairwiseTransitionPlanRecord) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+    fn map_pairwise_plan_row(row: &rusqlite::Row) -> Result<PairwiseTransitionPlanRecord> {
+        let db_aligned: i32 = row.get(11)?;
+        let bp_aligned: i32 = row.get(12)?;
+        let tr_aligned: i32 = row.get(13)?;
+        let ph_comp: i32 = row.get(14)?;
+        let vo_safe: i32 = row.get(15)?;
+        let safe_bm: i32 = row.get(18)?;
+        let beatmix_rdy: i32 = row.get(21)?;
+        let fallback_rdy: i32 = row.get(22)?;
+        let tx_exec: i32 = row.get(23)?;
+        let superseded_val: i32 = row.get(31).unwrap_or(0);
+        let from_cue_out: f64 = row.get(4)?;
+        let raw_sched_exec: f64 = row.get(36).unwrap_or(0.0);
+
+        Ok(PairwiseTransitionPlanRecord {
+            id: row.get(0)?,
+            room_id: row.get(1)?,
+            from_submission_id: row.get(2)?,
+            to_submission_id: row.get(3)?,
+            from_cue_out_sec: from_cue_out,
+            to_cue_in_sec: row.get(5)?,
+            primary_technique: row.get(6)?,
+            primary_duration_sec: row.get(7)?,
+            alternative_techniques_json: row.get(8)?,
+            tempo_compatibility: row.get(9)?,
+            beatgrid_confidence: row.get(10)?,
+            downbeat_aligned: db_aligned == 1,
+            beat_phase_aligned: bp_aligned == 1,
+            transient_aligned: tr_aligned == 1,
+            phrase_compatible: ph_comp == 1,
+            vocal_overlap_safe: vo_safe == 1,
+            energy_progression: row.get(16)?,
+            confidence: row.get(17)?,
+            is_safe_beatmix: safe_bm == 1,
+            fallback_technique: row.get(19)?,
+            status: row.get(20)?,
+            beatmix_ready: beatmix_rdy == 1,
+            fallback_ready: fallback_rdy == 1,
+            transition_executable: tx_exec == 1,
+            created_at: row.get(24)?,
+            from_audio_fingerprint: row.get(25).unwrap_or_default(),
+            to_audio_fingerprint: row.get(26).unwrap_or_default(),
+            from_analysis_version: row.get(27).unwrap_or(0),
+            to_analysis_version: row.get(28).unwrap_or(0),
+            dj_level: row.get(29).unwrap_or(2),
+            mood_id: row.get(30).unwrap_or_default(),
+            superseded: superseded_val == 1,
+            queue_revision: row.get(32).unwrap_or(1),
+            incoming_playback_rate: row.get(33).unwrap_or(1.0),
+            outgoing_target_rate: row.get(34).unwrap_or(1.0),
+            beat_alignment_offset_sec: row.get(35).unwrap_or(0.0),
+            scheduled_execution_sec: if raw_sched_exec > 0.0 { raw_sched_exec } else { from_cue_out },
+            bpm_relationship: row.get(37).unwrap_or_else(|_| "no_beatmatch".to_string()),
+            current_bpm: row.get(38).unwrap_or(None),
+            incoming_bpm: row.get(39).unwrap_or(None),
+            outgoing_section_type: row.get(40).unwrap_or_else(|_| "phrase".to_string()),
+            incoming_section_type: row.get(41).unwrap_or_else(|_| "intro".to_string()),
+            vocal_overlap_policy: row.get(42).unwrap_or_else(|_| "avoid_vocal_clash".to_string()),
+            vocal_handover_type: row.get(43).unwrap_or_else(|_| "clean_instrumental".to_string()),
+            duration_beats: row.get::<_, i64>(44).unwrap_or(16).max(1) as u32,
+            eq_bass_handover_schedule_json: row.get(45).unwrap_or_else(|_| "{}".to_string()),
+            from_cue_in_sec: row.get(46).unwrap_or(0.0),
+            min_listening_sec: row.get(47).unwrap_or(12.0),
+            min_hook_exposure_sec: row.get(48).unwrap_or(12.0),
+            target_window_sec: row.get(49).unwrap_or(135.0),
+            max_exposure_sec: row.get(50).unwrap_or(180.0),
+            hook_verified: row.get::<_, i32>(51).unwrap_or(0) == 1,
+            selected_exit_reason: row.get(52).unwrap_or_default(),
+            max_exposure_enforced: row.get::<_, i32>(53).unwrap_or(0) == 1,
+        })
+    }
+
+    fn write_pairwise_plan_with_conn(conn: &Connection, plan: &PairwiseTransitionPlanRecord) -> Result<()> {
         conn.execute(
             "INSERT OR REPLACE INTO pairwise_transition_plans (
                 id, room_id, from_submission_id, to_submission_id, from_cue_out_sec, to_cue_in_sec,
                 primary_technique, primary_duration_sec, alternative_techniques_json,
                 tempo_compatibility, beatgrid_confidence, downbeat_aligned, beat_phase_aligned,
                 transient_aligned, phrase_compatible, vocal_overlap_safe, energy_progression,
-                confidence, is_safe_beatmix, fallback_technique, created_at
+                confidence, is_safe_beatmix, fallback_technique,
+                status, beatmix_ready, fallback_ready, transition_executable, created_at,
+                from_audio_fingerprint, to_audio_fingerprint, from_analysis_version, to_analysis_version,
+                dj_level, mood_id, superseded, queue_revision,
+                incoming_playback_rate, outgoing_target_rate, beat_alignment_offset_sec,
+                scheduled_execution_sec, bpm_relationship, current_bpm, incoming_bpm,
+                outgoing_section_type, incoming_section_type, vocal_overlap_policy,
+                vocal_handover_type, duration_beats, eq_bass_handover_schedule_json,
+                from_cue_in_sec, min_listening_sec, min_hook_exposure_sec, target_window_sec,
+                max_exposure_sec, hook_verified, selected_exit_reason, max_exposure_enforced
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33,
+                ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46,
+                ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54
             )",
             params![
                 plan.id, plan.room_id, plan.from_submission_id, plan.to_submission_id,
@@ -1515,10 +1630,65 @@ impl Database {
                 if plan.beat_phase_aligned { 1 } else { 0 }, if plan.transient_aligned { 1 } else { 0 },
                 if plan.phrase_compatible { 1 } else { 0 }, if plan.vocal_overlap_safe { 1 } else { 0 },
                 plan.energy_progression, plan.confidence, if plan.is_safe_beatmix { 1 } else { 0 },
-                plan.fallback_technique, plan.created_at
+                plan.fallback_technique, plan.status,
+                if plan.beatmix_ready { 1 } else { 0 },
+                if plan.fallback_ready { 1 } else { 0 },
+                if plan.transition_executable { 1 } else { 0 },
+                plan.created_at,
+                plan.from_audio_fingerprint, plan.to_audio_fingerprint,
+                plan.from_analysis_version, plan.to_analysis_version,
+                plan.dj_level, plan.mood_id,
+                if plan.superseded { 1 } else { 0 },
+                plan.queue_revision,
+                plan.incoming_playback_rate,
+                plan.outgoing_target_rate,
+                plan.beat_alignment_offset_sec,
+                if plan.scheduled_execution_sec > 0.0 { plan.scheduled_execution_sec } else { plan.from_cue_out_sec },
+                plan.bpm_relationship,
+                plan.current_bpm,
+                plan.incoming_bpm,
+                plan.outgoing_section_type,
+                plan.incoming_section_type,
+                plan.vocal_overlap_policy,
+                plan.vocal_handover_type,
+                plan.duration_beats as i64,
+                plan.eq_bass_handover_schedule_json,
+                plan.from_cue_in_sec,
+                plan.min_listening_sec,
+                plan.min_hook_exposure_sec,
+                plan.target_window_sec,
+                plan.max_exposure_sec,
+                if plan.hook_verified { 1 } else { 0 },
+                plan.selected_exit_reason,
+                if plan.max_exposure_enforced { 1 } else { 0 }
             ],
         )?;
         Ok(())
+    }
+
+    /// Inserts or replaces a precalculated pairwise transition plan.
+    pub fn save_pairwise_transition_plan(&self, plan: &PairwiseTransitionPlanRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        Self::write_pairwise_plan_with_conn(&conn, plan)
+    }
+
+    /// Saves a versioned pairwise transition plan ONLY if the room's live `queue_revision` has not
+    /// advanced past `plan.queue_revision`, preventing stale/late background plans from committing.
+    pub fn save_pairwise_plan_if_revision(&self, plan: &PairwiseTransitionPlanRecord) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let current_rev: i64 = conn
+            .query_row(
+                "SELECT COALESCE(queue_revision, 1) FROM local_party_rooms WHERE room_id = ?1",
+                params![plan.room_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(1);
+        if current_rev > plan.queue_revision {
+            return Ok(false);
+        }
+        Self::write_pairwise_plan_with_conn(&conn, plan)?;
+        Ok(true)
     }
 
     pub fn get_pairwise_transition_plan(
@@ -1533,50 +1703,75 @@ impl Database {
                     primary_technique, primary_duration_sec, alternative_techniques_json,
                     tempo_compatibility, beatgrid_confidence, downbeat_aligned, beat_phase_aligned,
                     transient_aligned, phrase_compatible, vocal_overlap_safe, energy_progression,
-                    confidence, is_safe_beatmix, fallback_technique, created_at
+                    confidence, is_safe_beatmix, fallback_technique,
+                    status, beatmix_ready, fallback_ready, transition_executable, created_at,
+                    from_audio_fingerprint, to_audio_fingerprint, from_analysis_version, to_analysis_version,
+                    dj_level, mood_id, superseded, queue_revision,
+                    incoming_playback_rate, outgoing_target_rate, beat_alignment_offset_sec,
+                    scheduled_execution_sec, bpm_relationship, current_bpm, incoming_bpm,
+                    outgoing_section_type, incoming_section_type, vocal_overlap_policy,
+                    vocal_handover_type, duration_beats, eq_bass_handover_schedule_json,
+                    from_cue_in_sec, min_listening_sec, min_hook_exposure_sec, target_window_sec,
+                    max_exposure_sec, hook_verified, selected_exit_reason, max_exposure_enforced
              FROM pairwise_transition_plans
-             WHERE room_id = ?1 AND from_submission_id = ?2 AND to_submission_id = ?3
-             ORDER BY created_at DESC LIMIT 1"
+             WHERE room_id = ?1 AND from_submission_id = ?2 AND to_submission_id = ?3 AND COALESCE(superseded, 0) = 0
+             ORDER BY queue_revision DESC, created_at DESC LIMIT 1"
         )?;
 
-        let mut rows = stmt.query_map(params![room_id, from_id, to_id], |row| {
-            let db_aligned: i32 = row.get(11)?;
-            let bp_aligned: i32 = row.get(12)?;
-            let tr_aligned: i32 = row.get(13)?;
-            let ph_comp: i32 = row.get(14)?;
-            let vo_safe: i32 = row.get(15)?;
-            let safe_bm: i32 = row.get(18)?;
-
-            Ok(PairwiseTransitionPlanRecord {
-                id: row.get(0)?,
-                room_id: row.get(1)?,
-                from_submission_id: row.get(2)?,
-                to_submission_id: row.get(3)?,
-                from_cue_out_sec: row.get(4)?,
-                to_cue_in_sec: row.get(5)?,
-                primary_technique: row.get(6)?,
-                primary_duration_sec: row.get(7)?,
-                alternative_techniques_json: row.get(8)?,
-                tempo_compatibility: row.get(9)?,
-                beatgrid_confidence: row.get(10)?,
-                downbeat_aligned: db_aligned == 1,
-                beat_phase_aligned: bp_aligned == 1,
-                transient_aligned: tr_aligned == 1,
-                phrase_compatible: ph_comp == 1,
-                vocal_overlap_safe: vo_safe == 1,
-                energy_progression: row.get(16)?,
-                confidence: row.get(17)?,
-                is_safe_beatmix: safe_bm == 1,
-                fallback_technique: row.get(19)?,
-                created_at: row.get(20)?,
-            })
-        })?;
-
+        let mut rows = stmt.query_map(params![room_id, from_id, to_id], Self::map_pairwise_plan_row)?;
         if let Some(r) = rows.next() {
             Ok(Some(r?))
         } else {
             Ok(None)
         }
+    }
+
+    /// Lists all active (non-superseded) pairwise plans in a room.
+    pub fn list_active_pairwise_plans_for_room(&self, room_id: &str) -> Result<Vec<PairwiseTransitionPlanRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, room_id, from_submission_id, to_submission_id, from_cue_out_sec, to_cue_in_sec,
+                    primary_technique, primary_duration_sec, alternative_techniques_json,
+                    tempo_compatibility, beatgrid_confidence, downbeat_aligned, beat_phase_aligned,
+                    transient_aligned, phrase_compatible, vocal_overlap_safe, energy_progression,
+                    confidence, is_safe_beatmix, fallback_technique,
+                    status, beatmix_ready, fallback_ready, transition_executable, created_at,
+                    from_audio_fingerprint, to_audio_fingerprint, from_analysis_version, to_analysis_version,
+                    dj_level, mood_id, superseded, queue_revision,
+                    incoming_playback_rate, outgoing_target_rate, beat_alignment_offset_sec,
+                    scheduled_execution_sec, bpm_relationship, current_bpm, incoming_bpm,
+                    outgoing_section_type, incoming_section_type, vocal_overlap_policy,
+                    vocal_handover_type, duration_beats, eq_bass_handover_schedule_json,
+                    from_cue_in_sec, min_listening_sec, min_hook_exposure_sec, target_window_sec,
+                    max_exposure_sec, hook_verified, selected_exit_reason, max_exposure_enforced
+             FROM pairwise_transition_plans
+             WHERE room_id = ?1 AND COALESCE(superseded, 0) = 0
+             ORDER BY queue_revision DESC, created_at ASC"
+        )?;
+        let rows = stmt.query_map(params![room_id], Self::map_pairwise_plan_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Marks specific pairwise plans as superseded so stale/orphaned plans cannot execute.
+    pub fn mark_pairwise_plans_superseded(&self, room_id: &str, plan_ids: &[String]) -> Result<usize> {
+        if plan_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut total = 0usize;
+        for pid in plan_ids {
+            total += tx.execute(
+                "UPDATE pairwise_transition_plans SET superseded = 1 WHERE room_id = ?1 AND id = ?2",
+                params![room_id, pid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(total)
     }
 
     /// Records transition execution outcome feedback to adapt future DJ transitions.
@@ -1587,9 +1782,14 @@ impl Database {
                 id, room_id, from_submission_id, to_submission_id, planned_technique,
                 actual_technique, planned_duration_sec, actual_duration_sec,
                 beat_alignment_maintained, vocal_phrase_cut, interrupted, interruption_reason,
-                host_skipped, error_detail, confidence, feedback_score, created_at
+                host_skipped, error_detail, confidence, feedback_score,
+                status, planned_execution_sec, actual_execution_sec, timing_deviation_ms,
+                actual_listening_sec, actual_hook_exposure_sec,
+                min_listening_sec, min_hook_exposure_sec, target_window_sec, max_exposure_sec,
+                selected_exit_reason, max_exposure_enforced, hook_verified, beatmix_or_fallback, created_at
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31
             )",
             params![
                 outcome.id, outcome.room_id, outcome.from_submission_id, outcome.to_submission_id,
@@ -1597,7 +1797,17 @@ impl Database {
                 outcome.actual_duration_sec, if outcome.beat_alignment_maintained { 1 } else { 0 },
                 if outcome.vocal_phrase_cut { 1 } else { 0 }, if outcome.interrupted { 1 } else { 0 },
                 outcome.interruption_reason, if outcome.host_skipped { 1 } else { 0 },
-                outcome.error_detail, outcome.confidence, outcome.feedback_score, outcome.created_at
+                outcome.error_detail, outcome.confidence, outcome.feedback_score,
+                outcome.status, outcome.planned_execution_sec, outcome.actual_execution_sec,
+                outcome.timing_deviation_ms, outcome.actual_listening_sec,
+                outcome.actual_hook_exposure_sec,
+                outcome.min_listening_sec, outcome.min_hook_exposure_sec,
+                outcome.target_window_sec, outcome.max_exposure_sec,
+                outcome.selected_exit_reason,
+                if outcome.max_exposure_enforced { 1 } else { 0 },
+                if outcome.hook_verified { 1 } else { 0 },
+                outcome.beatmix_or_fallback,
+                outcome.created_at
             ],
         )?;
         Ok(())
@@ -1613,7 +1823,11 @@ impl Database {
             "SELECT id, room_id, from_submission_id, to_submission_id, planned_technique,
                     actual_technique, planned_duration_sec, actual_duration_sec,
                     beat_alignment_maintained, vocal_phrase_cut, interrupted, interruption_reason,
-                    host_skipped, error_detail, confidence, feedback_score, created_at
+                    host_skipped, error_detail, confidence, feedback_score,
+                    status, planned_execution_sec, actual_execution_sec, timing_deviation_ms,
+                    actual_listening_sec, actual_hook_exposure_sec,
+                    min_listening_sec, min_hook_exposure_sec, target_window_sec, max_exposure_sec,
+                    selected_exit_reason, max_exposure_enforced, hook_verified, beatmix_or_fallback, created_at
              FROM transition_outcomes
              WHERE room_id = ?1
              ORDER BY created_at DESC LIMIT ?2"
@@ -1642,7 +1856,21 @@ impl Database {
                 error_detail: row.get(13)?,
                 confidence: row.get(14)?,
                 feedback_score: row.get(15)?,
-                created_at: row.get(16)?,
+                status: row.get(16)?,
+                planned_execution_sec: row.get(17)?,
+                actual_execution_sec: row.get(18)?,
+                timing_deviation_ms: row.get(19)?,
+                actual_listening_sec: row.get(20)?,
+                actual_hook_exposure_sec: row.get(21)?,
+                min_listening_sec: row.get(22).unwrap_or(12.0),
+                min_hook_exposure_sec: row.get(23).unwrap_or(12.0),
+                target_window_sec: row.get(24).unwrap_or(135.0),
+                max_exposure_sec: row.get(25).unwrap_or(180.0),
+                selected_exit_reason: row.get(26).unwrap_or_default(),
+                max_exposure_enforced: row.get::<_, i32>(27).unwrap_or(0) == 1,
+                hook_verified: row.get::<_, i32>(28).unwrap_or(0) == 1,
+                beatmix_or_fallback: row.get(29).unwrap_or_else(|_| "fallback".to_string()),
+                created_at: row.get(30)?,
             })
         })?;
 
@@ -2050,7 +2278,7 @@ impl Database {
                             bpm,
                             confidence: conf,
                         }],
-                        beat_timestamps_ms: beats,
+                        beat_timestamps_ms: beats.clone(),
                         downbeat_timestamps_ms: downbeats,
                         alternative_bpms: vec![bpm * 0.5, bpm * 2.0, bpm * 0.75],
                         sub_bass_energy: 0.40,
@@ -2079,6 +2307,17 @@ impl Database {
                         hook_candidates: Vec::new(),
                         timeline_alignment: None,
                         profile_version: 4,
+                        predicted_beatgrid_ms: beats,
+                        beatgrid_validation_tier: "predicted".to_string(),
+                        downbeat_phase_confirmed: false,
+                        bar_structure_confirmed: false,
+                        matched_beat_ratio: 0.0,
+                        median_residual_ms: 0.0,
+                        p90_residual_ms: 0.0,
+                        snapped_beats_count: 0,
+                        onset_agreement_score: 0.0,
+                        periodicity_consistency: 0.0,
+                        drift_stability_score: 0.0,
                     }));
                 }
             }

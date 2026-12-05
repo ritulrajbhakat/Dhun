@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useDhunStore } from '../../store/useDhunStore';
 import { StageVisualFxCanvas, FX_NAMES } from './StageVisualFxCanvas';
 import { AnimatedDjCharacter } from './AnimatedDjCharacter';
+import { FourDimensionDiagnosticsPanel } from './FourDimensionDiagnosticsPanel';
 import { webAudioEngine } from '../../audio/WebAudioEngine';
 import { TrackArtwork } from '../common/TrackArtwork';
 import { DjLevel } from '../../types';
@@ -66,8 +67,8 @@ const StageOscilloscopeWaveform: React.FC<{ isLive: boolean }> = ({ isLive }) =>
       ctx.strokeStyle = hasRealAudio
         ? '#2dd4bf'
         : isLive
-        ? 'rgba(148, 163, 184, 0.45)'
-        : 'rgba(148, 163, 184, 0.25)';
+          ? 'rgba(148, 163, 184, 0.45)'
+          : 'rgba(148, 163, 184, 0.25)';
       ctx.shadowColor = hasRealAudio ? '#14b8a6' : 'transparent';
       ctx.shadowBlur = hasRealAudio ? 12 : 0;
 
@@ -131,6 +132,10 @@ export const StageDisplayScreen: React.FC = () => {
     rollingQueue,
     vetoRecommendation,
     pendingIntakeJobs,
+    authoritativePlan,
+    activeAdjacentPlans,
+    recentTransitionOutcomes,
+    trackAnalysisDiagnostics,
     techniqueLog,
     deckSnapshots,
     audioContextState,
@@ -156,6 +161,10 @@ export const StageDisplayScreen: React.FC = () => {
     setPartyMood,
     setCrossfaderPos,
     updateDeckEq,
+    pauseDeckPlayback,
+    resumeDeckPlayback,
+    seekDeckPlayback,
+    skipCurrentDeck,
     resumePlaybackFromGesture,
   } = useDhunStore();
 
@@ -249,9 +258,9 @@ export const StageDisplayScreen: React.FC = () => {
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {});
+      document.documentElement.requestFullscreen?.().catch(() => { });
     } else {
-      document.exitFullscreen?.().catch(() => {});
+      document.exitFullscreen?.().catch(() => { });
     }
   };
 
@@ -578,335 +587,324 @@ export const StageDisplayScreen: React.FC = () => {
 
       {/* RESPONSIVE BOTTOM STAGE DOCK (prevents 5B / 5C / DJ collisions at any width) */}
       <div className="absolute bottom-3 left-3 right-3 md:bottom-6 md:left-6 md:right-6 z-40 flex flex-col-reverse sm:flex-row sm:items-end sm:justify-between gap-2.5 pointer-events-none">
-      {/* 5B. BOTTOM-LEFT: AUTOMATED DJ DECK & CANDIDATE STATUS CARD */}
-      <div className="w-full sm:w-64 md:w-72 lg:w-80 bg-zinc-950/85 backdrop-blur-2xl border border-white/15 p-3.5 sm:p-4 rounded-2xl sm:rounded-3xl shadow-[0_20px_50px_rgba(0,0,0,0.9)] pointer-events-auto">
-        <div className="flex items-center justify-between text-xs text-slate-400 mb-2 font-bold">
-          <span className="text-white flex items-center space-x-1.5">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                activeWebAudioDeck && audioContextState === 'running'
+        {/* 5B. BOTTOM-LEFT: AUTOMATED DJ DECK & CANDIDATE STATUS CARD */}
+        <div className="w-full sm:w-64 md:w-72 lg:w-80 bg-zinc-950/85 backdrop-blur-2xl border border-white/15 p-3.5 sm:p-4 rounded-2xl sm:rounded-3xl shadow-[0_20px_50px_rgba(0,0,0,0.9)] pointer-events-auto">
+          <div className="flex items-center justify-between text-xs text-slate-400 mb-2 font-bold">
+            <span className="text-white flex items-center space-x-1.5">
+              <span
+                className={`w-2 h-2 rounded-full ${activeWebAudioDeck && audioContextState === 'running'
                   ? 'bg-emerald-400 animate-pulse'
                   : isPartyLive
-                  ? 'bg-amber-400 animate-pulse'
-                  : 'bg-slate-500'
-              }`}
-            />
-            <span>
-              {activeWebAudioDeck && audioContextState === 'running'
-                ? `Playing • Deck ${String.fromCharCode(65 + activeWebAudioDeck.deckId)}`
-                : isPartyLive && audioContextState === 'suspended'
-                ? 'Audio Paused • Tap to Play'
-                : isPartyLive
-                ? 'Auto DJ Active'
-                : 'DJ Standby'}
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-slate-500'
+                  }`}
+              />
+              <span>
+                {activeWebAudioDeck && audioContextState === 'running'
+                  ? `Playing • Deck ${String.fromCharCode(65 + activeWebAudioDeck.deckId)}`
+                  : isPartyLive && audioContextState === 'suspended'
+                    ? 'Audio Paused • Tap to Play'
+                    : isPartyLive
+                      ? 'Auto DJ Active'
+                      : 'DJ Standby'}
+              </span>
             </span>
-          </span>
-          <span className="text-[10px] font-mono text-teal-300 bg-teal-500/10 border border-teal-500/30 px-2 py-0.5 rounded-full">
-            L{selectedDjLevel} • {exposedDecks}/{internalDeckCapacity} Decks
-            {latestTechnique ? ` • ${latestTechnique.techniqueLabel}` : ''}
-          </span>
-        </div>
+            <span className="text-[10px] font-mono text-teal-300 bg-teal-500/10 border border-teal-500/30 px-2 py-0.5 rounded-full">
+              L{selectedDjLevel} • {exposedDecks}/{internalDeckCapacity} Decks
+              {latestTechnique ? ` • ${latestTechnique.techniqueLabel}` : ''}
+            </span>
+          </div>
 
-        {isPartyLive && audioContextState !== 'running' && (
-          <button
-            type="button"
-            onClick={() => void resumePlaybackFromGesture()}
-            className="w-full mb-2.5 py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 text-black font-black text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/30 transition-all cursor-pointer"
-          >
-            <Volume2 className="w-4 h-4 shrink-0" />
-            <span>Click to Resume DJ Audio</span>
-          </button>
-        )}
+          {isPartyLive && audioContextState !== 'running' && (
+            <button
+              type="button"
+              onClick={() => void resumePlaybackFromGesture()}
+              className="w-full mb-2.5 py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 text-black font-black text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/30 transition-all cursor-pointer"
+            >
+              <Volume2 className="w-4 h-4 shrink-0" />
+              <span>Click to Resume DJ Audio</span>
+            </button>
+          )}
 
-        {activeWebAudioDeck ? (
-          <>
-            <div className="flex items-center space-x-3 mb-2">
-              <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-emerald-500 via-teal-600 to-sky-600 flex items-center justify-center shadow-lg">
-                <Disc3 className="w-6 h-6 text-white animate-[spin_4s_linear_infinite]" />
+          {activeWebAudioDeck ? (
+            <>
+              <div className="flex items-center space-x-3 mb-2">
+                <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-emerald-500 via-teal-600 to-sky-600 flex items-center justify-center shadow-lg">
+                  <Disc3 className="w-6 h-6 text-white animate-[spin_4s_linear_infinite]" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <h4 className="text-sm font-extrabold text-white truncate drop-shadow">
+                    {activeWebAudioDeck.title}
+                  </h4>
+                  <p className="text-xs text-slate-300 truncate">
+                    {activeWebAudioDeck.artist}
+                    {activeWebAudioDeck.bpm ? ` • ${Math.round(activeWebAudioDeck.bpm)} BPM` : ''}
+                    {activeWebAudioDeck.camelotKey ? ` • ${activeWebAudioDeck.camelotKey}` : ''}
+                  </p>
+                </div>
               </div>
-              <div className="flex-1 min-w-0">
-                <h4 className="text-sm font-extrabold text-white truncate drop-shadow">
-                  {activeWebAudioDeck.title}
-                </h4>
-                <p className="text-xs text-slate-300 truncate">
-                  {activeWebAudioDeck.artist}
-                  {activeWebAudioDeck.bpm ? ` • ${Math.round(activeWebAudioDeck.bpm)} BPM` : ''}
-                  {activeWebAudioDeck.camelotKey ? ` • ${activeWebAudioDeck.camelotKey}` : ''}
-                </p>
-              </div>
-            </div>
 
-            {/* Genuine AudioContext.currentTime progress bar (zero fake timers) */}
-            <div className="space-y-1 mb-2.5">
-              <div className="w-full h-1.5 bg-white/15 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-teal-400 rounded-full transition-all duration-200"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      (activeWebAudioDeck.positionSec / Math.max(0.1, activeWebAudioDeck.durationSec)) * 100
-                    )}%`,
-                  }}
+              {/* Genuine AudioContext.currentTime progress bar (zero fake timers) */}
+              <div className="space-y-1 mb-2.5">
+                <div className="w-full h-1.5 bg-white/15 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-teal-400 rounded-full transition-all duration-200"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        (activeWebAudioDeck.positionSec / Math.max(0.1, activeWebAudioDeck.durationSec)) * 100
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] font-mono text-slate-400">
+                  <span>{formatSec(activeWebAudioDeck.positionSec)}</span>
+                  <span>
+                    {preloadedWebAudioDeck
+                      ? `Next: Deck ${String.fromCharCode(65 + preloadedWebAudioDeck.deckId)}`
+                      : formatSec(activeWebAudioDeck.durationSec)}
+                  </span>
+                </div>
+              </div>
+            </>
+          ) : currentlyPlayingSubmission ? (
+            <>
+              <div className="flex items-center space-x-3 mb-2.5">
+                <TrackArtwork
+                  src={currentlyPlayingSubmission.thumbnail_url}
+                  title={currentlyPlayingSubmission.title}
+                  artist={currentlyPlayingSubmission.artist}
+                  size="md"
+                  className="w-11 h-11 rounded-xl shadow-lg border border-white/10 shrink-0"
                 />
+                <div className="flex-1 min-w-0">
+                  <h4 className="text-sm font-extrabold text-white truncate drop-shadow">
+                    {currentlyPlayingSubmission.title}
+                  </h4>
+                  <p className="text-xs text-slate-300 truncate">
+                    {currentlyPlayingSubmission.artist}
+                    {currentlyPlayingSubmission.bpm ? ` • ${Math.round(currentlyPlayingSubmission.bpm)} BPM` : ''}
+                    {currentlyPlayingSubmission.camelot_key ? ` • ${currentlyPlayingSubmission.camelot_key}` : ''}
+                  </p>
+                </div>
               </div>
-              <div className="flex justify-between text-[10px] font-mono text-slate-400">
-                <span>{formatSec(activeWebAudioDeck.positionSec)}</span>
-                <span>
-                  {preloadedWebAudioDeck
-                    ? `Next: Deck ${String.fromCharCode(65 + preloadedWebAudioDeck.deckId)}`
-                    : formatSec(activeWebAudioDeck.durationSec)}
-                </span>
+            </>
+          ) : preparedSubmission ? (
+            <>
+              <div className="flex items-center space-x-3 mb-2">
+                <TrackArtwork
+                  src={preparedSubmission.thumbnail_url}
+                  title={preparedSubmission.title}
+                  artist={preparedSubmission.artist}
+                  size="md"
+                  className="w-11 h-11 rounded-xl shadow-lg border border-white/10 shrink-0"
+                />
+                <div className="flex-1 min-w-0">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                    Prepared Next • Not Playing Yet
+                  </p>
+                  <h4 className="text-sm font-extrabold text-white truncate drop-shadow">
+                    {preparedSubmission.title}
+                  </h4>
+                  <p className="text-xs text-slate-300 truncate">
+                    {preparedSubmission.artist}
+                    {preparedSubmission.bpm ? ` • ${Math.round(preparedSubmission.bpm)} BPM` : ''}
+                    {preparedSubmission.camelot_key ? ` • ${preparedSubmission.camelot_key}` : ''}
+                  </p>
+                </div>
               </div>
-            </div>
-          </>
-        ) : currentlyPlayingSubmission ? (
-          <>
-            <div className="flex items-center space-x-3 mb-2.5">
-              <TrackArtwork
-                src={currentlyPlayingSubmission.thumbnail_url}
-                title={currentlyPlayingSubmission.title}
-                artist={currentlyPlayingSubmission.artist}
-                size="md"
-                className="w-11 h-11 rounded-xl shadow-lg border border-white/10 shrink-0"
-              />
-              <div className="flex-1 min-w-0">
-                <h4 className="text-sm font-extrabold text-white truncate drop-shadow">
-                  {currentlyPlayingSubmission.title}
-                </h4>
-                <p className="text-xs text-slate-300 truncate">
-                  {currentlyPlayingSubmission.artist}
-                  {currentlyPlayingSubmission.bpm ? ` • ${Math.round(currentlyPlayingSubmission.bpm)} BPM` : ''}
-                  {currentlyPlayingSubmission.camelot_key ? ` • ${currentlyPlayingSubmission.camelot_key}` : ''}
+              <div className="bg-amber-500/10 border border-amber-400/25 rounded-xl px-2.5 py-1.5 mb-2.5">
+                <p className="text-[10px] text-amber-200 leading-tight">
+                  {autoDjStatusNote ||
+                    `Score ${preparedSubmission.dj_score.toFixed(1)} • ${preparedSubmission.acquisition_status}`}
                 </p>
               </div>
-            </div>
-          </>
-        ) : preparedSubmission ? (
-          <>
-            <div className="flex items-center space-x-3 mb-2">
-              <TrackArtwork
-                src={preparedSubmission.thumbnail_url}
-                title={preparedSubmission.title}
-                artist={preparedSubmission.artist}
-                size="md"
-                className="w-11 h-11 rounded-xl shadow-lg border border-white/10 shrink-0"
-              />
-              <div className="flex-1 min-w-0">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
-                  Prepared Next • Not Playing Yet
-                </p>
-                <h4 className="text-sm font-extrabold text-white truncate drop-shadow">
-                  {preparedSubmission.title}
-                </h4>
-                <p className="text-xs text-slate-300 truncate">
-                  {preparedSubmission.artist}
-                  {preparedSubmission.bpm ? ` • ${Math.round(preparedSubmission.bpm)} BPM` : ''}
-                  {preparedSubmission.camelot_key ? ` • ${preparedSubmission.camelot_key}` : ''}
-                </p>
+            </>
+          ) : submissions.length > 0 ? (
+            <div className="space-y-2 mb-2.5">
+              <div className="flex items-center space-x-3">
+                <div className="w-10 h-10 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                  <Music className="w-5 h-5 text-amber-300" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <h4 className="text-xs font-extrabold text-white truncate">
+                    No Track Playing • {submissions.length} in Pool
+                  </h4>
+                  <p className="text-[11px] text-slate-300 truncate">
+                    {pendingIntakeJobs > 0
+                      ? `Processing ${pendingIntakeJobs} link(s) in background…`
+                      : topRecommendation
+                        ? `Suggested: ${topRecommendation.title} (${topRecommendation.technique_label})`
+                        : 'Awaiting authorized playable audio'}
+                  </p>
+                </div>
               </div>
-            </div>
-            <div className="bg-amber-500/10 border border-amber-400/25 rounded-xl px-2.5 py-1.5 mb-2.5">
-              <p className="text-[10px] text-amber-200 leading-tight">
-                {autoDjStatusNote ||
-                  `Score ${preparedSubmission.dj_score.toFixed(1)} • ${preparedSubmission.acquisition_status}`}
-              </p>
-            </div>
-          </>
-        ) : submissions.length > 0 ? (
-          <div className="space-y-2 mb-2.5">
-            <div className="flex items-center space-x-3">
-              <div className="w-10 h-10 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
-                <Music className="w-5 h-5 text-amber-300" />
-              </div>
-              <div className="flex-1 min-w-0">
-                <h4 className="text-xs font-extrabold text-white truncate">
-                  No Track Playing • {submissions.length} in Pool
-                </h4>
-                <p className="text-[11px] text-slate-300 truncate">
-                  {pendingIntakeJobs > 0
-                    ? `Processing ${pendingIntakeJobs} link(s) in background…`
+              <div className="bg-amber-500/10 border border-amber-400/25 rounded-xl px-2.5 py-1.5">
+                <p className="text-[10px] text-amber-200 leading-tight">
+                  {autoDjPlaybackState === 'awaiting_playable_audio' && autoDjStatusNote
+                    ? autoDjStatusNote
                     : topRecommendation
-                    ? `Suggested: ${topRecommendation.title} (${topRecommendation.technique_label})`
-                    : 'Awaiting authorized playable audio'}
+                      ? `${topRecommendation.category_label} • Rec Fit ${topRecommendation.compatibility_score.toFixed(1)} • ${topRecommendation.is_playable ? 'Playable now' : topRecommendation.playability_label.replace(/_/g, ' ')
+                      }`
+                      : 'Open Auto DJ & Cache (Press M) for live DJ recommendations.'}
                 </p>
               </div>
+              {activeRoom && activeRoom.status === 'created' && (
+                <button
+                  onClick={handleStartRoom}
+                  disabled={isBusy}
+                  className="w-full mt-2 py-2 rounded-xl bg-gradient-to-r from-teal-400 to-emerald-400 hover:from-teal-300 hover:to-emerald-300 text-black font-black text-xs flex items-center justify-center space-x-1.5 shadow-lg shadow-teal-500/25 transition-all disabled:opacity-50"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  <span>Start Party &amp; Play Now</span>
+                </button>
+              )}
             </div>
-            <div className="bg-amber-500/10 border border-amber-400/25 rounded-xl px-2.5 py-1.5">
-              <p className="text-[10px] text-amber-200 leading-tight">
-                {autoDjPlaybackState === 'awaiting_playable_audio' && autoDjStatusNote
-                  ? autoDjStatusNote
-                  : topRecommendation
-                  ? `${topRecommendation.category_label} • Score ${topRecommendation.compatibility_score.toFixed(1)} • ${
-                      topRecommendation.is_playable ? 'Playable now' : topRecommendation.playability_label.replace(/_/g, ' ')
-                    }`
-                  : 'Open Auto DJ & Cache (Press M) for live DJ recommendations.'}
-              </p>
+          ) : (
+            <div className="py-2 text-center space-y-2 mb-2.5">
+              {activeRoom && activeRoom.status !== 'closed' && (
+                <button
+                  onClick={async () => {
+                    try {
+                      setIsBusy(true);
+                      await seedRoomStarter(selectedMoodId, 5);
+                      if (activeRoom && activeRoom.status === 'created') {
+                        await startLocalRoom();
+                      }
+                    } catch (e: any) {
+                      setRoomFeedback({ type: 'err', text: e?.message || 'Failed to seed starter pool' });
+                    } finally {
+                      setIsBusy(false);
+                    }
+                  }}
+                  disabled={isBusy}
+                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 text-black font-black text-xs flex items-center justify-center space-x-2 mx-auto shadow-lg shadow-amber-500/20 transition-all disabled:opacity-50"
+                >
+                  <Sparkles className="w-4 h-4 fill-current" />
+                  <span>Auto-Seed 5 {activeMoodProfile?.display_name || 'Party'} Essentials &amp; Play</span>
+                </button>
+              )}
             </div>
+          )}
+
+          <div className="flex items-center justify-between pt-2 border-t border-white/10 gap-2">
+            <button
+              onClick={() => {
+                setActiveDrawerTab('submit');
+                setShowHostDrawer(true);
+              }}
+              className="flex-1 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-[11px] font-bold text-slate-200 flex items-center justify-center space-x-1.5 transition-colors"
+            >
+              <Link2 className="w-3.5 h-3.5 text-amber-400" />
+              <span>Submit Song</span>
+            </button>
+
             {activeRoom && activeRoom.status === 'created' && (
               <button
                 onClick={handleStartRoom}
                 disabled={isBusy}
-                className="w-full mt-2 py-2 rounded-xl bg-gradient-to-r from-teal-400 to-emerald-400 hover:from-teal-300 hover:to-emerald-300 text-black font-black text-xs flex items-center justify-center space-x-1.5 shadow-lg shadow-teal-500/25 transition-all disabled:opacity-50"
+                className="px-3 py-1.5 rounded-xl bg-teal-400 hover:bg-teal-300 text-black text-[11px] font-black flex items-center space-x-1 shadow-lg shadow-teal-400/30 transition-all"
               >
-                <Play className="w-4 h-4 fill-current" />
-                <span>Start Party &amp; Play Now</span>
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>Start</span>
               </button>
             )}
-          </div>
-        ) : (
-          <div className="py-3 text-center space-y-2 mb-2">
-            <div className="w-10 h-10 mx-auto rounded-xl bg-white/5 border border-white/10 flex items-center justify-center">
-              <Music className="w-5 h-5 text-slate-400" />
-            </div>
-            <h4 className="text-sm font-bold text-slate-200">Private DJ Pool Empty</h4>
-            <p className="text-[11px] text-slate-400 leading-snug">
-              {activeRoom && activeRoom.status !== 'closed'
-                ? 'Seed pre-analyzed bangers immediately or submit YouTube links.'
-                : 'Start the local helper on this laptop and create a private LAN party room.'}
-            </p>
-            {activeRoom && activeRoom.status !== 'closed' && (
+
+            {isPartyLive && (
               <button
-                onClick={async () => {
-                  try {
-                    setIsBusy(true);
-                    await seedRoomStarter(selectedMoodId, 5);
-                    if (activeRoom && activeRoom.status === 'created') {
-                      await startLocalRoom();
-                    }
-                  } catch (e: any) {
-                    setRoomFeedback({ type: 'err', text: e?.message || 'Failed to seed starter pool' });
-                  } finally {
-                    setIsBusy(false);
-                  }
-                }}
+                onClick={handleCloseRoom}
                 disabled={isBusy}
-                className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 text-black font-black text-xs flex items-center justify-center space-x-2 mx-auto shadow-lg shadow-amber-500/20 transition-all disabled:opacity-50"
+                className="px-3 py-1.5 rounded-xl bg-rose-600/80 hover:bg-rose-500 text-white text-[11px] font-bold flex items-center space-x-1 transition-colors"
+                title="Explicitly close party room and clean temporary cache"
               >
-                <Sparkles className="w-4 h-4 fill-current" />
-                <span>Auto-Seed 5 {activeMoodProfile?.display_name || 'Party'} Essentials &amp; Play</span>
+                <Square className="w-3 h-3 fill-current" />
+                <span>Close</span>
               </button>
             )}
           </div>
-        )}
-
-        <div className="flex items-center justify-between pt-2 border-t border-white/10 gap-2">
-          <button
-            onClick={() => {
-              setActiveDrawerTab('submit');
-              setShowHostDrawer(true);
-            }}
-            className="flex-1 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-[11px] font-bold text-slate-200 flex items-center justify-center space-x-1.5 transition-colors"
-          >
-            <Link2 className="w-3.5 h-3.5 text-amber-400" />
-            <span>Submit Song</span>
-          </button>
-
-          {activeRoom && activeRoom.status === 'created' && (
-            <button
-              onClick={handleStartRoom}
-              disabled={isBusy}
-              className="px-3 py-1.5 rounded-xl bg-teal-400 hover:bg-teal-300 text-black text-[11px] font-black flex items-center space-x-1 shadow-lg shadow-teal-400/30 transition-all"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Start</span>
-            </button>
-          )}
-
-          {isPartyLive && (
-            <button
-              onClick={handleCloseRoom}
-              disabled={isBusy}
-              className="px-3 py-1.5 rounded-xl bg-rose-600/80 hover:bg-rose-500 text-white text-[11px] font-bold flex items-center space-x-1 transition-colors"
-              title="Explicitly close party room and clean temporary cache"
-            >
-              <Square className="w-3 h-3 fill-current" />
-              <span>Close</span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* 5C. BOTTOM-RIGHT: REAL REACHABLE LAN QR CARD (ZERO FAKE IPs) */}
-      <div className="w-full sm:w-52 md:w-60 lg:w-72 bg-zinc-950/85 backdrop-blur-2xl border border-white/15 p-3 sm:p-4 rounded-2xl sm:rounded-3xl shadow-[0_20px_50px_rgba(0,0,0,0.9)] pointer-events-auto flex flex-col items-center text-center">
-        {/* Compact mobile bar header */}
-        <div className="w-full flex items-center justify-between sm:justify-center sm:mb-2.5">
-          <h4 className="text-xs font-bold tracking-wider text-slate-200 uppercase flex items-center gap-1.5">
-            <QrCode className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>Same-Wi-Fi Guest QR</span>
-            {activeRoom && activeRoom.status !== 'closed' && (
-              <span className="sm:hidden font-mono text-[10px] text-amber-300 ml-1">({activeRoom.room_code})</span>
-            )}
-          </h4>
-          <button
-            type="button"
-            onClick={() => setShowMobileQr((prev) => !prev)}
-            className="sm:hidden px-2 py-1 rounded-lg bg-white/10 text-[10px] font-bold text-slate-200 flex items-center gap-1"
-          >
-            <span>{showMobileQr ? 'Hide' : 'Show QR'}</span>
-            {showMobileQr ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
-          </button>
         </div>
 
-        <div className={`${showMobileQr ? 'flex' : 'hidden'} sm:flex flex-col items-center w-full mt-2 sm:mt-0`}>
-        {activeRoom && activeRoom.status !== 'closed' && lanReachable && qrSvg ? (
-          <>
-            <div
-              className="w-28 h-28 md:w-32 md:h-32 lg:w-36 lg:h-36 bg-white p-2 rounded-2xl shadow-inner flex items-center justify-center mb-2 overflow-hidden [&>svg]:w-full [&>svg]:h-full"
-              dangerouslySetInnerHTML={{ __html: qrSvg }}
-            />
-            <p className="text-xs font-black tracking-wide text-white uppercase drop-shadow">
-              SCAN TO REQUEST
-            </p>
-            <p className="text-[11px] font-bold text-amber-300 mt-0.5">
-              स्कैन कर गाना मांगें &bull; Code: <span className="font-mono">{activeRoom.room_code}</span>
-            </p>
-            <button
-              onClick={handleCopyGuestUrl}
-              className="mt-1.5 px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-mono text-slate-300 flex items-center gap-1.5 max-w-full"
-              title="Copy LAN Guest Join URL"
-            >
-              <Wifi className="w-3 h-3 text-emerald-400 shrink-0" />
-              <span className="truncate">{detectedLanIp}</span>
-              {copiedUrl ? <Check className="w-3 h-3 text-emerald-400 shrink-0" /> : <Copy className="w-3 h-3 shrink-0" />}
-            </button>
-          </>
-        ) : (
-          <div className="w-full py-4 px-3 rounded-2xl bg-black/50 border border-dashed border-white/15 flex flex-col items-center justify-center space-y-2 mb-1">
-            <QrCode className="w-9 h-9 text-slate-600" />
-            <p className="text-xs font-bold text-slate-300">
-              {activeRoom && activeRoom.status !== 'closed' && !lanReachable
-                ? 'No Reachable LAN Wi-Fi'
-                : 'Local LAN QR Inactive'}
-            </p>
-            <p className="text-[10px] text-slate-400 leading-relaxed">
-              {lanNotice ||
-                'Connect to your Local DHUN Helper and create a private LAN party room to generate a real Wi-Fi QR code.'}
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-1.5 mt-1">
-              {!helperConnected && (
-                <button
-                  onClick={handleLaunchHelperProtocol}
-                  disabled={launchingHelper}
-                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-300 text-[11px] font-bold transition-colors flex items-center gap-1"
-                >
-                  <Power className={`w-3 h-3 ${launchingHelper ? 'animate-spin' : ''}`} />
-                  <span>{launchingHelper ? 'Launching…' : 'Launch Helper'}</span>
-                </button>
+        {/* 5C. BOTTOM-RIGHT: REAL REACHABLE LAN QR CARD (ZERO FAKE IPs) */}
+        <div className="w-full sm:w-52 md:w-60 lg:w-72 bg-zinc-950/85 backdrop-blur-2xl border border-white/15 p-3 sm:p-4 rounded-2xl sm:rounded-3xl shadow-[0_20px_50px_rgba(0,0,0,0.9)] pointer-events-auto flex flex-col items-center text-center">
+          {/* Compact mobile bar header */}
+          <div className="w-full flex items-center justify-between sm:justify-center sm:mb-2.5">
+            <h4 className="text-xs font-bold tracking-wider text-slate-200 uppercase flex items-center gap-1.5">
+              <QrCode className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>Same-Wi-Fi Guest QR</span>
+              {activeRoom && activeRoom.status !== 'closed' && (
+                <span className="sm:hidden font-mono text-[10px] text-amber-300 ml-1">({activeRoom.room_code})</span>
               )}
-              <button
-                onClick={() => {
-                  setActiveDrawerTab('party');
-                  setShowHostDrawer(true);
-                }}
-                className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-300 text-[11px] font-bold transition-colors"
-              >
-                Open Local Setup
-              </button>
-            </div>
+            </h4>
+            <button
+              type="button"
+              onClick={() => setShowMobileQr((prev) => !prev)}
+              className="sm:hidden px-2 py-1 rounded-lg bg-white/10 text-[10px] font-bold text-slate-200 flex items-center gap-1"
+            >
+              <span>{showMobileQr ? 'Hide' : 'Show QR'}</span>
+              {showMobileQr ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
+            </button>
           </div>
-        )}
+
+          <div className={`${showMobileQr ? 'flex' : 'hidden'} sm:flex flex-col items-center w-full mt-2 sm:mt-0`}>
+            {activeRoom && activeRoom.status !== 'closed' && lanReachable && qrSvg ? (
+              <>
+                <div
+                  className="w-28 h-28 md:w-32 md:h-32 lg:w-36 lg:h-36 bg-white p-2 rounded-2xl shadow-inner flex items-center justify-center mb-2 overflow-hidden [&>svg]:w-full [&>svg]:h-full"
+                  dangerouslySetInnerHTML={{ __html: qrSvg }}
+                />
+                <p className="text-xs font-black tracking-wide text-white uppercase drop-shadow">
+                  SCAN TO REQUEST
+                </p>
+                <p className="text-[11px] font-bold text-amber-300 mt-0.5">
+                  स्कैन कर गाना मांगें &bull; Code: <span className="font-mono">{activeRoom.room_code}</span>
+                </p>
+                <button
+                  onClick={handleCopyGuestUrl}
+                  className="mt-1.5 px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-mono text-slate-300 flex items-center gap-1.5 max-w-full"
+                  title="Copy LAN Guest Join URL"
+                >
+                  <Wifi className="w-3 h-3 text-emerald-400 shrink-0" />
+                  <span className="truncate">{detectedLanIp}</span>
+                  {copiedUrl ? <Check className="w-3 h-3 text-emerald-400 shrink-0" /> : <Copy className="w-3 h-3 shrink-0" />}
+                </button>
+              </>
+            ) : (
+              <div className="w-full py-4 px-3 rounded-2xl bg-black/50 border border-dashed border-white/15 flex flex-col items-center justify-center space-y-2 mb-1">
+                <QrCode className="w-9 h-9 text-slate-600" />
+                <p className="text-xs font-bold text-slate-300">
+                  {activeRoom && activeRoom.status !== 'closed' && !lanReachable
+                    ? 'No Reachable LAN Wi-Fi'
+                    : 'Local LAN QR Inactive'}
+                </p>
+                <p className="text-[10px] text-slate-400 leading-relaxed">
+                  {lanNotice ||
+                    'Connect to your Local DHUN Helper and create a private LAN party room to generate a real Wi-Fi QR code.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-1.5 mt-1">
+                  {!helperConnected && (
+                    <button
+                      onClick={handleLaunchHelperProtocol}
+                      disabled={launchingHelper}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-300 text-[11px] font-bold transition-colors flex items-center gap-1"
+                    >
+                      <Power className={`w-3 h-3 ${launchingHelper ? 'animate-spin' : ''}`} />
+                      <span>{launchingHelper ? 'Launching…' : 'Launch Helper'}</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setActiveDrawerTab('party');
+                      setShowHostDrawer(true);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-300 text-[11px] font-bold transition-colors"
+                  >
+                    Open Local Setup
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
-      </div>
       </div>
 
       {/* ============================================================ */}
@@ -938,41 +936,37 @@ export const StageDisplayScreen: React.FC = () => {
             <div className="flex space-x-1.5 my-4">
               <button
                 onClick={() => setActiveDrawerTab('party')}
-                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${
-                  activeDrawerTab === 'party'
-                    ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                    : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
-                }`}
+                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${activeDrawerTab === 'party'
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                  : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
+                  }`}
               >
                 Local Party
               </button>
               <button
                 onClick={() => setActiveDrawerTab('submit')}
-                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${
-                  activeDrawerTab === 'submit'
-                    ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                    : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
-                }`}
+                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${activeDrawerTab === 'submit'
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                  : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
+                  }`}
               >
                 Submit Song ({submissions.length})
               </button>
               <button
                 onClick={() => setActiveDrawerTab('dj')}
-                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${
-                  activeDrawerTab === 'dj'
-                    ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                    : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
-                }`}
+                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${activeDrawerTab === 'dj'
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                  : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
+                  }`}
               >
                 Auto DJ &amp; Cache
               </button>
               <button
                 onClick={() => setActiveDrawerTab('fx')}
-                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${
-                  activeDrawerTab === 'fx'
-                    ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                    : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
-                }`}
+                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition-all ${activeDrawerTab === 'fx'
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                  : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
+                  }`}
               >
                 15 Video FX
               </button>
@@ -989,11 +983,10 @@ export const StageDisplayScreen: React.FC = () => {
                         <span>Host Local DHUN Helper</span>
                       </h4>
                       <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                          helperConnected
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                            : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                        }`}
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${helperConnected
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                          : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                          }`}
                       >
                         {helperConnected ? `Running v${helperVersion || '2.0'}` : 'Not Detected'}
                       </span>
@@ -1151,11 +1144,10 @@ export const StageDisplayScreen: React.FC = () => {
 
                     {roomFeedback && (
                       <div
-                        className={`text-xs px-3 py-2 rounded-lg border flex items-center gap-2 ${
-                          roomFeedback.type === 'ok'
-                            ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
-                            : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
-                        }`}
+                        className={`text-xs px-3 py-2 rounded-lg border flex items-center gap-2 ${roomFeedback.type === 'ok'
+                          ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                          : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+                          }`}
                       >
                         {roomFeedback.type === 'ok' ? (
                           <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -1211,11 +1203,10 @@ export const StageDisplayScreen: React.FC = () => {
 
                     {submitFeedback && (
                       <div
-                        className={`text-xs px-3 py-2 rounded-lg border flex items-center gap-2 ${
-                          submitFeedback.type === 'ok'
-                            ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
-                            : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
-                        }`}
+                        className={`text-xs px-3 py-2 rounded-lg border flex items-center gap-2 ${submitFeedback.type === 'ok'
+                          ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                          : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+                          }`}
                       >
                         {submitFeedback.type === 'ok' ? (
                           <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -1311,8 +1302,8 @@ export const StageDisplayScreen: React.FC = () => {
                             sub.acquisition_status === 'cached_authorized'
                               ? 'ready'
                               : sub.acquisition_status === 'restricted_by_provider'
-                              ? 'metadata_only'
-                              : sub.acquisition_status;
+                                ? 'metadata_only'
+                                : sub.acquisition_status;
 
                           return (
                             <div
@@ -1336,11 +1327,10 @@ export const StageDisplayScreen: React.FC = () => {
                                       <span className="text-[9px] uppercase font-mono text-amber-300">[{sub.version_tag}]</span>
                                     )}
                                     <span
-                                      className={`text-[8px] font-mono px-1.5 py-0.2 rounded font-bold uppercase ${
-                                        sub.submitted_by_type === 'guest'
-                                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                                          : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                                      }`}
+                                      className={`text-[8px] font-mono px-1.5 py-0.2 rounded font-bold uppercase ${sub.submitted_by_type === 'guest'
+                                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                        : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                                        }`}
                                     >
                                       {sub.submitted_by_type === 'guest' ? 'GUEST REQUEST' : 'DHUN PICK'}
                                     </span>
@@ -1357,15 +1347,14 @@ export const StageDisplayScreen: React.FC = () => {
                               <div className="flex items-center gap-1.5 shrink-0">
                                 {sub.queue_position !== null && sub.queue_position !== undefined && (
                                   <span
-                                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold flex items-center gap-1 ${
-                                      sub.queue_position === 0
-                                        ? 'bg-amber-500/20 border border-amber-500/40 text-amber-300'
-                                        : sub.queue_position === 1
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold flex items-center gap-1 ${sub.queue_position === 0
+                                      ? 'bg-amber-500/20 border border-amber-500/40 text-amber-300'
+                                      : sub.queue_position === 1
                                         ? 'bg-cyan-500/20 border border-cyan-500/40 text-cyan-300'
                                         : sub.queue_position === 2
-                                        ? 'bg-sky-500/20 border border-sky-500/40 text-sky-300'
-                                        : 'bg-zinc-800 border border-zinc-700 text-slate-300'
-                                    }`}
+                                          ? 'bg-sky-500/20 border border-sky-500/40 text-sky-300'
+                                          : 'bg-zinc-800 border border-zinc-700 text-slate-300'
+                                      }`}
                                     title={
                                       sub.is_protected
                                         ? 'Protected Window: Order and track identity frozen for autonomous playback'
@@ -1377,10 +1366,10 @@ export const StageDisplayScreen: React.FC = () => {
                                       {sub.queue_position === 0
                                         ? 'Playing'
                                         : sub.queue_position === 1
-                                        ? 'Next'
-                                        : sub.queue_position === 2
-                                        ? 'Following'
-                                        : `#${sub.queue_position}`}
+                                          ? 'Next'
+                                          : sub.queue_position === 2
+                                            ? 'Following'
+                                            : `#${sub.queue_position}`}
                                     </span>
                                   </span>
                                 )}
@@ -1474,114 +1463,25 @@ export const StageDisplayScreen: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Explainable DJ Recommendations (Works even with incomplete metadata; honest playability) */}
-                  <div className="bg-zinc-900/90 p-3.5 rounded-xl border border-white/10 space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <h4 className="text-xs font-bold text-teal-300 uppercase">
-                        DJ Suggestions ({recommendations.length})
-                      </h4>
-                      <button
-                        onClick={() => evaluateDjPool()}
-                        disabled={!activeRoom || activeRoom.status === 'closed'}
-                        className="text-[10px] font-bold text-amber-300 hover:text-amber-200 disabled:opacity-40"
-                      >
-                        Re-evaluate
-                      </button>
-                    </div>
-
-                    {recommendations.length === 0 ? (
-                      <p className="text-[11px] text-slate-400">
-                        Submit songs to receive ranked DJ suggestions explaining compatibility, missing metadata, and recommended transition techniques.
-                      </p>
-                    ) : (
-                      <div className="space-y-2">
-                        {recommendations.map((rec) => {
-                          const playabilityBadge = (() => {
-                            if (rec.is_playable || rec.playability_label === 'playable_now') {
-                              return {
-                                cls: 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300',
-                                label: 'Playable Now',
-                              };
-                            }
-                            if (rec.playability_label === 'processing') {
-                              return {
-                                cls: 'bg-sky-500/20 border-sky-500/40 text-sky-300',
-                                label: 'Processing',
-                              };
-                            }
-                            if (rec.playability_label === 'failed') {
-                              return {
-                                cls: 'bg-rose-500/20 border-rose-500/40 text-rose-300',
-                                label: 'Audio Failed',
-                              };
-                            }
-                            return {
-                              cls: 'bg-amber-500/15 border-amber-500/35 text-amber-300',
-                              label: 'Metadata Only • Not Playable',
-                            };
-                          })();
-
-                          return (
-                            <div
-                              key={`${rec.category}-${rec.submission_id}`}
-                              className="p-2.5 rounded-lg bg-black/50 border border-white/10 space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-2 flex-wrap">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="px-1.5 py-0.5 rounded bg-teal-500/20 border border-teal-400/35 text-[9px] font-bold uppercase text-teal-200">
-                                    {rec.category_label}
-                                  </span>
-                                  <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${playabilityBadge.cls}`}>
-                                    {playabilityBadge.label}
-                                  </span>
-                                </div>
-                                <span className="text-[10px] font-mono text-slate-300">
-                                  Score <strong className="text-white">{rec.compatibility_score.toFixed(1)}</strong> &bull; Conf{' '}
-                                  {Math.round(rec.confidence * 100)}%
-                                </span>
-                              </div>
-
-                              <div>
-                                <p className="text-xs font-bold text-white truncate">{rec.title}</p>
-                                <p className="text-[10px] text-slate-400 truncate">{rec.artist}</p>
-                              </div>
-
-                              <div className="text-[10px] text-slate-300 space-y-0.5">
-                                {rec.reasons.slice(0, 3).map((reason, idx) => (
-                                  <p key={idx} className="leading-snug">
-                                    &bull; {reason}
-                                  </p>
-                                ))}
-                              </div>
-
-                              <div className="text-[10px] bg-white/5 border border-white/10 rounded-md px-2 py-1 text-slate-200">
-                                <span className="font-bold text-amber-300">Mix: {rec.technique_label}</span> — {rec.technique_reason}
-                              </div>
-
-                              <div className="flex flex-wrap gap-1 text-[9px] font-mono">
-                                {rec.known_signals.map((sig) => (
-                                  <span
-                                    key={`k-${sig}`}
-                                    className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25"
-                                  >
-                                    ✓ {sig}
-                                  </span>
-                                ))}
-                                {rec.missing_signals.map((sig) => (
-                                  <span
-                                    key={`m-${sig}`}
-                                    className="px-1.5 py-0.5 rounded bg-zinc-800 text-slate-400 border border-white/10"
-                                  >
-                                    ? {sig}
-                                  </span>
-                                ))}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                  {/* Stage 6: Separated 4-Dimension Diagnostics & Deck Recovery Controls */}
+                  <FourDimensionDiagnosticsPanel
+                    recommendations={recommendations}
+                    trackAnalysisDiagnostics={trackAnalysisDiagnostics}
+                    activeAdjacentPlans={activeAdjacentPlans}
+                    authoritativePlan={authoritativePlan}
+                    recentTransitionOutcomes={recentTransitionOutcomes}
+                    submissions={submissions}
+                    deckSnapshots={deckSnapshots}
+                    audioContextState={audioContextState}
+                    exposedDecks={exposedDecks}
+                    disableEvaluate={!activeRoom || activeRoom.status === 'closed'}
+                    onEvaluatePool={() => void evaluateDjPool()}
+                    onPauseDeck={pauseDeckPlayback}
+                    onResumeDeck={resumeDeckPlayback}
+                    onSeekDeck={seekDeckPlayback}
+                    onSkipDeck={skipCurrentDeck}
+                    onUnlockAudio={() => void resumePlaybackFromGesture()}
+                  />
 
                   {/* Real DJ Technique Execution Log (Honest report of actual WebAudio transitions) */}
                   <div className="bg-zinc-900/90 p-3.5 rounded-xl border border-white/10 space-y-2">
@@ -1745,11 +1645,10 @@ export const StageDisplayScreen: React.FC = () => {
                           setCurrentFxIndex(idx);
                           setAutoCycleFx(false);
                         }}
-                        className={`p-2.5 rounded-lg border text-left text-xs font-bold transition-all flex items-center justify-between ${
-                          currentFxIndex === idx
-                            ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-md'
-                            : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
-                        }`}
+                        className={`p-2.5 rounded-lg border text-left text-xs font-bold transition-all flex items-center justify-between ${currentFxIndex === idx
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-md'
+                          : 'bg-zinc-900 border-white/5 text-slate-400 hover:text-white'
+                          }`}
                       >
                         <span className="truncate">FX {idx + 1}: {name}</span>
                         {currentFxIndex === idx && (
