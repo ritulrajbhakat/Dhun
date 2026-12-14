@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useDhunStore } from '../../store/useDhunStore';
 import { CURATED_MOODS } from '../../api/ipc';
+import { HELPER_DOWNLOAD_URL } from '../../config';
 import { DjLevel } from '../../types';
 import {
   Disc,
@@ -190,7 +191,7 @@ export const PartySetupScreen: React.FC = () => {
                 helperConnected ? 'bg-cyan-400 shadow-[0_0_8px_#22d3ee]' : 'bg-amber-400 animate-pulse'
               }`}
             />
-            <span>{helperConnected ? `Helper v${helperVersion || '2.1.0'}` : 'Connecting Engine...'}</span>
+            <span>{helperConnected ? `Helper v${helperVersion || '2.1.0'}` : 'Helper not detected'}</span>
             {detectedLanIp && (
               <>
                 <span className="text-slate-600">|</span>
@@ -203,6 +204,19 @@ export const PartySetupScreen: React.FC = () => {
           </div>
         </div>
       </header>
+
+      {!helperConnected && (
+        <div role="status" className="mx-6 mt-4 rounded-xl border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-100">
+          <p className="font-semibold">DHUN needs its free Local Helper running on this laptop.</p>
+          <p className="mt-1 text-amber-100/80">
+            It fetches and analyses songs and hosts the guest QR page on your Wi-Fi. Install it once,
+            then start it from here with <code className="font-mono">dhun://start</code>.{' '}
+            <a className="underline font-semibold" href={HELPER_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer">
+              Download the helper
+            </a>
+          </p>
+        </div>
+      )}
 
       {/* Main Console Workstation */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-6 py-6 flex flex-col gap-6">

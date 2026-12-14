@@ -330,12 +330,20 @@ async fn main() -> Result<()> {
     }
 
     // Paths configuration
-    let base_dir = PathBuf::from("c:/Users/ritul/.gemini/antigravity-ide/scratch/dhun");
+    // Repository root: DHUN_REPO_DIR if set, otherwise the current working directory.
+    let base_dir = std::env::var_os("DHUN_REPO_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("cannot determine working directory"));
     let curated_json_path = base_dir.join("curated_616_songs.json");
     let state_json_path = base_dir.join("ingestion_state.json");
     let cache_dir = base_dir.join("cache");
-    let venv_scripts = base_dir.join("resolver-service").join(".venv").join("Scripts");
-    let yt_dlp_exe = venv_scripts.join("yt-dlp.exe");
+    let venv = base_dir.join("resolver-service").join(".venv");
+    let (venv_scripts, yt_dlp_name) = if cfg!(windows) {
+        (venv.join("Scripts"), "yt-dlp.exe")
+    } else {
+        (venv.join("bin"), "yt-dlp")
+    };
+    let yt_dlp_exe = venv_scripts.join(yt_dlp_name);
     let ffmpeg_dir = venv_scripts.clone();
     let db_path = base_dir.join("dhun_local_helper.db");
 

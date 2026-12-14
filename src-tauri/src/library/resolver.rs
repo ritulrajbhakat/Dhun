@@ -126,19 +126,15 @@ pub async fn download_authorized_proof(
         );
     }
 
-    if let Ok((loopback_file_url, loopback_addr)) =
-        validate_loopback_resolver_url(&proof.direct_https_audio_url)
-    {
-        return fetch_and_ingest_loopback_audio(
-            parsed,
-            &loopback_file_url,
-            loopback_addr,
+    // SECURITY: a *submitted* proof is untrusted input (guests can supply it). Loopback targets
+    // are only ever fetched when they come from the host-configured resolver's own response,
+    // never from a proof, otherwise any guest could make this machine GET arbitrary local services.
+    if validate_loopback_resolver_url(&proof.direct_https_audio_url).is_ok() {
+        return (
+            AcquisitionStatus::Failed,
+            "Submitted authorized streams may not point at loopback/local services.".to_string(),
             None,
-            proof.expected_sha256.as_deref(),
-            downloader.cache_dir(),
-            db,
-        )
-        .await;
+        );
     }
 
     let safe_name = format!("auth_{}", parsed.video_id);

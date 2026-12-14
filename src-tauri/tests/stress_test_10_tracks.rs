@@ -7,6 +7,7 @@ use dhun_lib::dj::levels::DjLevel;
 use serde_json::json;
 
 #[test]
+#[ignore = "needs live Firebase credentials or local audio fixtures; run with `cargo test -- --ignored`"]
 fn test_10_track_stress_library_dsp_and_transitions() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let default_cache = manifest_dir
@@ -156,7 +157,7 @@ fn test_10_track_stress_library_dsp_and_transitions() {
             is_acoustic_ballad: out_gen.iter().any(|g| g == "acoustic_ballad"),
             is_percussion_heavy: out_res.timing_profile.kick_presence > 0.6 || out_res.timing_profile.syncopation_index > 0.4,
             predicted_energy_direction: Some("steady".to_string()),
-            vocal_style: None,
+            vocal_style: None, ..Default::default()
         };
 
         let in_input = TrackTransitionInput {
@@ -177,7 +178,7 @@ fn test_10_track_stress_library_dsp_and_transitions() {
             is_acoustic_ballad: in_gen.iter().any(|g| g == "acoustic_ballad"),
             is_percussion_heavy: in_res.timing_profile.kick_presence > 0.6 || in_res.timing_profile.syncopation_index > 0.4,
             predicted_energy_direction: Some("rising".to_string()),
-            vocal_style: None,
+            vocal_style: None, ..Default::default()
         };
 
         for level in [
@@ -247,7 +248,7 @@ fn test_10_track_stress_library_dsp_and_transitions() {
         is_acoustic_ballad: false,
         is_percussion_heavy: true,
         predicted_energy_direction: Some("steady".to_string()),
-        vocal_style: None,
+        vocal_style: None, ..Default::default()
     };
 
     let tit_input = TrackTransitionInput {
@@ -268,7 +269,7 @@ fn test_10_track_stress_library_dsp_and_transitions() {
         is_acoustic_ballad: false,
         is_percussion_heavy: true,
         predicted_energy_direction: Some("rising".to_string()),
-        vocal_style: None,
+        vocal_style: None, ..Default::default()
     };
 
     let mut mood_coverage_plans = Vec::new();

@@ -251,7 +251,7 @@ async fn test_two_installation_catalogue_sharing_and_dsp_bypass() {
         beat_grid_json: retrieved_meta.beat_grid_json.clone().unwrap(),
         phrase_markers_json: retrieved_meta.phrase_markers_json.clone().unwrap(),
         overall_energy: retrieved_meta.overall_energy.unwrap_or(0.7),
-        danceability: retrieved_meta.danceability.unwrap_or(0.7),
+        danceability: retrieved_meta.danceability.unwrap_or(0.7), ..Default::default()
     };
 
     assert_eq!(local_analysis.original_bpm, 126.0);

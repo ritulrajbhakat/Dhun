@@ -15,6 +15,7 @@ use dhun_lib::sync::firestore::{from_firestore_document, to_firestore_document, 
 use dhun_lib::sync::MetadataSyncManager;
 
 #[tokio::test]
+#[ignore = "needs live Firebase credentials or local audio fixtures; run with `cargo test -- --ignored`"]
 async fn test_single_song_two_installation_controlled_acceptance() {
     println!("\n==================================================================");
     println!("DHUN — SINGLE-SONG FIREBASE UPLOAD & TWO-INSTALLATION ACCEPTANCE TEST");
@@ -332,7 +333,7 @@ async fn test_single_song_two_installation_controlled_acceptance() {
         beat_grid_json: loaded_b.beat_grid_json.clone().unwrap(),
         phrase_markers_json: loaded_b.phrase_markers_json.clone().unwrap_or_else(|| "[]".to_string()),
         overall_energy: loaded_b.overall_energy.unwrap_or(0.7),
-        danceability: loaded_b.danceability.unwrap_or(0.7),
+        danceability: loaded_b.danceability.unwrap_or(0.7), ..Default::default()
     };
     let bypass_elapsed = start_instant.elapsed();
 

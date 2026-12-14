@@ -16,7 +16,7 @@
 7. Displays a local Wi-Fi QR code that guests scan from their mobile phones.
 8. Guests search the local catalog and submit song requests without installing any application.
 9. Host approves, prioritizes, or triggers immediate "Force Next" overrides.
-10. Audio playback runs in an isolated, high-priority native Rust audio thread that continues uninterrupted even if the host UI refreshes, crashes, or guest Wi-Fi drops.
+10. Audio playback depends on how DHUN is run: in the **web build** (the Vercel site) the browser's Web Audio engine renders the mix, driven by the Local Helper; in the **Tauri desktop shell** a native Rust/CPAL thread does. Only the desktop path survives a UI reload.
 
 ---
 
@@ -24,7 +24,7 @@
 
 - **Local-First & Offline**: Zero mandatory cloud infrastructure, external AI APIs, or streaming subscriptions.
 - **Deterministic Signal Processing**: Algorithmic autocorrelation BPM detection, Constant-Q / chromagram Camelot key estimation, 16/32-bar phrase segmentation, and rule-based energy curves.
-- **Audio Thread Isolation**: Real-time CPAL audio thread runs with zero memory allocations, zero disk I/O, zero database locks, and lock-free SPSC communication channels.
+- **Audio Thread Isolation (desktop/CPAL path)**: The real-time callback uses pre-allocated scratch buffers, moves its state into the closure and communicates over lock-free channels. Known exception: the periodic telemetry snapshot allocates a small `Vec` (tracked for removal), so "zero allocations" is a goal, not yet a guarantee.
 - **Host Override Supremacy**: Host retains full priority with manual mixing controls and explicit Force Next overrides.
 - **Rolling Audio Cache**: Preloads active + 2 upcoming tracks, maintains a 10-track rolling window protected by active deck locks, and clears temporary cache after 3 hours of inactivity while strictly preserving permanent SQLite metadata.
 
@@ -183,8 +183,7 @@ npm run dev
 
 ### 4. Run Automated Backend Test Suite
 ```powershell
-cd src-tauri
-cargo test
+cargo test --manifest-path src-tauri/Cargo.toml --lib --tests
 ```
 
 ### 5. Build Release Desktop Installer
@@ -221,12 +220,12 @@ npm run tauri build
 
 ## 10. Automated Test Suite Verification
 
-The native test suite (`src-tauri/tests/engine_tests.rs`) runs **31 unit and integration tests** verifying core DSP, scheduler resilience, security, and SQLite persistence:
+| Suite | Command | Notes |
+|---|---|---|
+| Frontend | `npm test` | vitest |
+| Resolver | `python -m pytest resolver-service/test_app.py` | mocks yt-dlp |
+| Rust (deterministic) | `cargo test --manifest-path src-tauri/Cargo.toml --lib --tests` | what CI runs |
+| Rust (live) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored` | needs `DHUN_FIREBASE_API_KEY` and local audio fixtures |
 
-```powershell
-cargo test --test engine_tests
-# Result: ok. 31 passed; 0 failed; 0 ignored; finished in 0.24s
-```
-
-All 31 tests are continuously executed and verified on native Windows build runners.
-
+Two `engine_tests` are currently `#[ignore]`d as **known failing** and need triage (search for `KNOWN FAILING`).
+Test counts change often; trust CI output rather than a number written here.

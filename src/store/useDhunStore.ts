@@ -1,3 +1,4 @@
+import { logIgnored } from '../utils/log';
 import { create } from 'zustand';
 import {
   DjLevel,
@@ -328,7 +329,7 @@ export const useDhunStore = create<DhunState>((set, get) => {
           transition_executable: status === 'verified' || status === 'fallback_required',
           created_at: Date.now(),
         })
-        .catch(() => { });
+        .catch(logIgnored);
     },
     onTransitionStarted: (_fromDeckId, _fromSubId, toDeckId, toSubId, execution) => {
       const { activeRoom } = get();
@@ -344,7 +345,7 @@ export const useDhunStore = create<DhunState>((set, get) => {
             deck_id: toDeckId,
           })
           .then(() => get().refreshRoomDashboard())
-          .catch(() => { });
+          .catch(logIgnored);
       }
     },
     onTransitionOutcome: (outcome: TransitionLifecycleOutcome) => {
@@ -384,7 +385,7 @@ export const useDhunStore = create<DhunState>((set, get) => {
           status: outcome.status,
           created_at: Date.now(),
         })
-        .catch(() => { });
+        .catch(logIgnored);
     },
     onTransitionRecoveryNeeded: () => {
       const { activeRoom } = get();
@@ -396,7 +397,7 @@ export const useDhunStore = create<DhunState>((set, get) => {
             void get().driveAutoDjLoop();
           }
         })
-        .catch(() => { });
+        .catch(logIgnored);
     },
     onTrackEnded: (deckId, finishedSubId, listeningSeconds, hookExposureSec) => {
       const { activeRoom } = get();
@@ -444,7 +445,7 @@ export const useDhunStore = create<DhunState>((set, get) => {
 
           await get().driveAutoDjLoop();
         })
-        .catch(() => { });
+        .catch(logIgnored);
     },
   });
 
@@ -1207,7 +1208,7 @@ export const useDhunStore = create<DhunState>((set, get) => {
               autoDjStatusNote: `Skipped unplayable/corrupt cache entry (${errMsg}) without interrupting playback.`,
             });
           })
-          .catch(() => { });
+          .catch(logIgnored);
       } finally {
         isPreparingDeck = false;
       }
@@ -1227,8 +1228,8 @@ export const useDhunStore = create<DhunState>((set, get) => {
           dj_level: level,
         });
         set({ activeRoom: updated });
-        await get().evaluateDjPool().catch(() => { });
-        await get().refreshRoomDashboard().catch(() => { });
+        await get().evaluateDjPool().catch(logIgnored);
+        await get().refreshRoomDashboard().catch(logIgnored);
         if (get().activeRoom?.status === 'live') {
           void get().driveAutoDjLoop();
         }
@@ -1249,8 +1250,8 @@ export const useDhunStore = create<DhunState>((set, get) => {
           primary_mood_id: moodId,
         });
         set({ activeRoom: updated });
-        await get().evaluateDjPool().catch(() => { });
-        await get().refreshRoomDashboard().catch(() => { });
+        await get().evaluateDjPool().catch(logIgnored);
+        await get().refreshRoomDashboard().catch(logIgnored);
         if (get().activeRoom?.status === 'live') {
           void get().driveAutoDjLoop();
         }
@@ -1361,7 +1362,7 @@ export const useDhunStore = create<DhunState>((set, get) => {
               event: 'playing',
               deck_id: prepared.deckId,
             })
-            .catch(() => { });
+            .catch(logIgnored);
           void get().driveAutoDjLoop();
           return;
         }

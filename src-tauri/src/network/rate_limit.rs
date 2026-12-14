@@ -21,7 +21,11 @@ impl RateLimiter {
         let now = chrono::Utc::now().timestamp();
         let cutoff = now - self.window_secs;
 
-        let mut map = self.state.lock().unwrap();
+        let mut map = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Evict idle keys so the map cannot grow without bound.
+        if map.len() > 1024 {
+            map.retain(|_, ts| ts.iter().any(|&t| t > cutoff));
+        }
         let timestamps = map.entry(guest_id.to_string()).or_default();
 
         // Prune older requests
@@ -36,3 +40,27 @@ impl RateLimiter {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_after_limit_and_isolates_keys() {
+        let rl = RateLimiter::new(3, 60);
+        assert!(rl.check_and_record("a"));
+        assert!(rl.check_and_record("a"));
+        assert!(rl.check_and_record("a"));
+        assert!(!rl.check_and_record("a"));
+        assert!(rl.check_and_record("b"));
+    }
+
+    #[test]
+    fn idle_keys_are_evicted() {
+        let rl = RateLimiter::new(1, 0); // zero-second window: everything is immediately stale
+        for i in 0..2000 {
+            rl.check_and_record(&format!("k{i}"));
+        }
+        assert!(rl.state.lock().unwrap().len() <= 1100);
+    }
+}

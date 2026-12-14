@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use dhun_lib::sync::firestore::{FirestoreClient, FirestoreConfig};
 
 #[tokio::test]
+#[ignore = "needs live Firebase credentials or local audio fixtures; run with `cargo test -- --ignored`"]
 async fn test_online_catalogue_backup_and_reset() {
     println!("\n==================================================================");
     println!("DHUN — COMPLETE ONLINE SONG METADATA CATALOGUE RESET");

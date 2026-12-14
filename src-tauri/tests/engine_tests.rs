@@ -2154,7 +2154,7 @@ mod tests {
                 party_name: "Sharma Wedding Sangeet".to_string(),
                 dj_level: Some(3),
                 primary_mood_id: Some("sangeet".to_string()),
-                secondary_mood_id: Some("punjabi_tashan".to_string()),
+                secondary_mood_id: Some("punjabi_tashan".to_string()), ..Default::default()
             }),
         )
         .await
@@ -2191,7 +2191,7 @@ mod tests {
                 party_name: "Offline Host Only".to_string(),
                 dj_level: Some(1),
                 primary_mood_id: Some("shaadi".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -2318,7 +2318,7 @@ mod tests {
                 party_name: "Room A".to_string(),
                 dj_level: Some(2),
                 primary_mood_id: Some("shaadi".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -2332,7 +2332,7 @@ mod tests {
                 party_name: "Room B".to_string(),
                 dj_level: Some(2),
                 primary_mood_id: Some("baraat".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -2745,7 +2745,11 @@ mod tests {
         .unwrap();
         assert_eq!(restricted.acquisition_status, AcquisitionStatus::RestrictedByProvider);
         assert!(restricted.cached_entry.is_none());
-        assert!(restricted.sync_outbox_id.is_some());
+        // `run_local_song_pipeline` only queues Stage 6 metadata when it was freshly analysed locally; a
+        // restricted-provider song has no audio, so nothing is queued HERE. NOTE: the helper's intake worker
+        // (local_helper_routes.rs) has a separate, unconditional Stage 6 call - see the strict-xfail test in
+        // tests/integration/helper_resolver for that known defect.
+        assert!(restricted.sync_outbox_id.is_none());
 
         // 2. Authorized locally cached WAV audio -> full Stage 4 cache + Stage 5 local DSP analysis + Stage 6 offline sync queue
         let wav_path = temp_cache.join("authorized_cached_track.wav");
@@ -2943,7 +2947,7 @@ mod tests {
                 None
             },
             created_at: now,
-            updated_at: now,
+            updated_at: now, ..Default::default()
         };
 
         let pool = vec![
@@ -3015,7 +3019,7 @@ mod tests {
                 party_name: "Stream Room A".to_string(),
                 dj_level: Some(3),
                 primary_mood_id: Some("shaadi".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -3029,7 +3033,7 @@ mod tests {
                 party_name: "Stream Room B".to_string(),
                 dj_level: Some(2),
                 primary_mood_id: Some("baraat".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -3274,7 +3278,7 @@ mod tests {
                 party_name: "Safe Close Lifecycle Test".to_string(),
                 dj_level: Some(3),
                 primary_mood_id: Some("shaadi".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -3333,7 +3337,7 @@ mod tests {
                 local_cache_path: Some(p.to_string_lossy().to_string()),
                 cache_id: None,
                 created_at: now + idx as i64,
-                updated_at: now + idx as i64,
+                updated_at: now + idx as i64, ..Default::default()
             })
             .unwrap();
 
@@ -3376,7 +3380,7 @@ mod tests {
                 submission_id: "sub_play_1".to_string(),
                 event: "playing".to_string(),
                 deck_id: Some(0),
-                error_detail: None,
+                error_detail: None, ..Default::default()
             }),
         )
         .await
@@ -3398,7 +3402,7 @@ mod tests {
                 submission_id: "sub_bad_2".to_string(),
                 event: "decode_failed".to_string(),
                 deck_id: Some(1),
-                error_detail: Some("Simulated Web Audio decode error".to_string()),
+                error_detail: Some("Simulated Web Audio decode error".to_string()), ..Default::default()
             }),
         )
         .await
@@ -3502,7 +3506,7 @@ mod tests {
                 party_name: "Concurrency Stress Party".to_string(),
                 dj_level: Some(2),
                 primary_mood_id: Some("desi_club".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -3694,7 +3698,7 @@ mod tests {
                 party_name: "Async Queue Test".to_string(),
                 dj_level: Some(3),
                 primary_mood_id: Some("shaadi".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -3822,7 +3826,7 @@ mod tests {
                 local_cache_path: if acq == "cached_authorized" { Some("/tmp/t.wav".to_string()) } else { None },
                 cache_id: if acq == "cached_authorized" { Some(format!("c_{}", id)) } else { None },
                 created_at: now,
-                updated_at: now,
+                updated_at: now, ..Default::default()
             }
         };
 
@@ -4077,7 +4081,7 @@ mod tests {
                 party_name: "Async Auth Regression".to_string(),
                 dj_level: Some(3),
                 primary_mood_id: Some("house_party".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -4382,7 +4386,7 @@ mod tests {
                 party_name: "Cross Port Loopback Room".to_string(),
                 dj_level: Some(2),
                 primary_mood_id: Some("house_party".to_string()),
-                secondary_mood_id: None,
+                secondary_mood_id: None, ..Default::default()
             }),
         )
         .await
@@ -4428,7 +4432,7 @@ mod tests {
         assert!(sub_row.local_cache_path.is_some());
         assert!(sub_row.cache_id.is_some());
 
-        // 4. Verify direct download_authorized_proof with loopback URL
+        // 4. A directly submitted proof with a loopback URL must be REJECTED (guests are untrusted)
         let parsed = stage_1_validate_and_identify("https://www.youtube.com/watch?v=oHg5SJYRHA0").unwrap();
         let proof = AuthorizedStreamProof {
             direct_https_audio_url: audio_url.clone(),
@@ -4439,11 +4443,11 @@ mod tests {
         let (proof_status, note, path) = download_authorized_proof(&parsed, &proof, &downloader, &db).await;
         assert_eq!(
             proof_status,
-            dhun_lib::library::pipeline::AcquisitionStatus::CachedAuthorized,
-            "Direct proof with loopback URL must acquire successfully"
+            dhun_lib::library::pipeline::AcquisitionStatus::Failed,
+            "A submitted proof pointing at loopback must be rejected (SSRF guard)"
         );
-        assert!(path.is_some());
-        assert!(note.contains("cached locally"));
+        assert!(path.is_none());
+        assert!(note.contains("loopback"), "unexpected note: {note}");
 
         let _ = std::fs::remove_dir_all(&temp_cache);
     }
@@ -4499,7 +4503,7 @@ mod tests {
             local_cache_path: if acq == "cached_authorized" { Some("/tmp/x.wav".to_string()) } else { None },
             cache_id: if acq == "cached_authorized" { Some(format!("c_{}", id)) } else { None },
             created_at: now,
-            updated_at: now,
+            updated_at: now, ..Default::default()
         };
 
         // 1. Very small pool: 1 metadata-only track with missing BPM, key, energy
@@ -5002,7 +5006,7 @@ mod tests {
             local_cache_path: Some(format!("/tmp/{}.wav", id)),
             cache_id: Some(format!("c_{}", id)),
             created_at: now,
-            updated_at: now,
+            updated_at: now, ..Default::default()
         };
 
         let desi_club = get_mood_by_id("desi_club").unwrap();
@@ -5093,7 +5097,7 @@ mod tests {
             local_cache_path: Some(format!("/tmp/{}.wav", id)),
             cache_id: Some(format!("c_{}", id)),
             created_at: now,
-            updated_at: now,
+            updated_at: now, ..Default::default()
         };
 
         // Contrast 1: Shaadi vs Cocktail Night
@@ -5247,8 +5251,10 @@ mod tests {
             let t_cocktail_out = TrackTransitionInput {
                 track_id: "t_c_out".to_string(),
                 deck_id: 0,
-                duration_sec: 300.0,
-                current_pos_sec: 250.0,
+                // Short enough that the planned exit lands inside the engine's 180s hard exposure cap
+                // (an exit scheduled past the cap is, correctly, forced into a safe quick cut).
+                duration_sec: 170.0,
+                current_pos_sec: 120.0,
                 bpm: Some(120.0),
                 camelot_key: Some("8A".to_string()),
                 overall_energy: Some(0.60),
@@ -5277,11 +5283,22 @@ mod tests {
                 tempo_policy: dhun_lib::dj::decision_engine::TempoQualityPolicy::for_dj_level(DjLevel::Level2SmartMixing),
             };
             let plan_cocktail = plan_dj_transition(&t_cocktail_out, &t_cocktail_in, &ctx_cocktail);
-            assert!(plan_cocktail.duration_beats >= 32, "Cocktail Night must enforce long luxurious blend (>= 32 beats)");
+            assert!(plan_cocktail.duration_beats >= 32, "Cocktail Night must enforce long luxurious blend (>= 32 beats); plan = {:#?}", plan_cocktail);
             assert_eq!(plan_cocktail.musical_purpose, "preserve_dance_momentum");
             assert_eq!(plan_cocktail.eq_bass_handover_schedule.incoming_low_cut_until_frac, 0.50, "Phase Guardrail: incoming low cut held until 0.50 swap");
             assert!(plan_cocktail.eq_bass_handover_schedule.outgoing_low_cut_at_frac <= 0.50, "Phase Guardrail: outgoing low cut at or before 0.50 swap");
             assert!(plan_cocktail.eq_bass_handover_schedule.mid_carve_db <= -6.0, "Phase Guardrail: mid carve at least -6 dB");
+
+            // Exposure-policy contract (discovered via the engine's own explanation): a track that is already
+            // past the 180s hard-exposure cap with no safe boundary before it is forced into a safe quick cut,
+            // even for Cocktail Night. This is the behaviour the original (250s/300s) fixture was hitting.
+            let mut t_past_cap = t_cocktail_out.clone();
+            t_past_cap.duration_sec = 300.0;
+            t_past_cap.current_pos_sec = 250.0;
+            let plan_past_cap = plan_dj_transition(&t_past_cap, &t_cocktail_in, &ctx_cocktail);
+            assert_eq!(plan_past_cap.selected_exit_reason, "hard_max_exposure_fallback");
+            assert_eq!(plan_past_cap.selected_technique, "safe_quick_cut");
+            assert!(plan_past_cap.duration_beats <= 8);
         }
     }
 
@@ -5526,7 +5543,7 @@ mod tests {
             mix_out_point_ms: 180_000,
             hook_candidates: Vec::new(),
             timeline_alignment: None,
-            profile_version: 4,
+            profile_version: 4, ..Default::default()
         };
 
         let out_track = TrackTransitionInput {

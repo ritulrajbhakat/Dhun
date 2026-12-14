@@ -9,6 +9,7 @@ use dhun_lib::dj::selector::{choose_technique_for_pair, evaluate_submission_dj_i
 use dhun_lib::sync::firestore::{from_firestore_document, FirestoreClient, FirestoreConfig};
 
 #[tokio::test]
+#[ignore = "needs live Firebase credentials or local audio fixtures; run with `cargo test -- --ignored`"]
 async fn test_baraat_l3_autonomous_party_workflow() {
     println!("\n==================================================================");
     println!("DHUN — AUTONOMOUS PARTY START & QUEUE POPULATION ACCEPTANCE TEST");
@@ -51,7 +52,7 @@ async fn test_baraat_l3_autonomous_party_workflow() {
         created_at: test_run_id,
         started_at: Some(test_run_id),
         closed_at: None,
-        updated_at: test_run_id,
+        updated_at: test_run_id, ..Default::default()
     };
     db.create_local_party_room(&room).expect("Failed to create local party room");
     println!("-> Created local party room: '{}' (Mood: Baraat, DJ Level: L3)", room.room_id);
@@ -187,7 +188,7 @@ async fn test_baraat_l3_autonomous_party_workflow() {
                 local_cache_path: None,
                 cache_id: Some(format!("cache_{}", doc_id)),
                 created_at: meta.created_at,
-                updated_at: meta.updated_at,
+                updated_at: meta.updated_at, ..Default::default()
             }
         })
         .collect();

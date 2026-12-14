@@ -148,7 +148,7 @@ fn test_audio_pack_real_track_analysis_and_transitions() {
             is_acoustic_ballad: false,
             is_percussion_heavy: out_res.timing_profile.kick_presence > 0.6,
             predicted_energy_direction: Some("rising".to_string()),
-            vocal_style: None,
+            vocal_style: None, ..Default::default()
         };
 
         let in_input = TrackTransitionInput {
@@ -169,7 +169,7 @@ fn test_audio_pack_real_track_analysis_and_transitions() {
             is_acoustic_ballad: false,
             is_percussion_heavy: in_res.timing_profile.kick_presence > 0.6,
             predicted_energy_direction: Some("rising".to_string()),
-            vocal_style: None,
+            vocal_style: None, ..Default::default()
         };
 
         for level in [

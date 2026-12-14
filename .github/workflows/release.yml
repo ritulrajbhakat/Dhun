@@ -1,0 +1,83 @@
+name: Release helper
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # A tag can only publish if the full CI suite passes on that exact commit.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  windows-installer:
+    needs: ci
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Build helper
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release --bin dhun-local-helper
+      - name: Package helper bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-helper-win | Out-Null
+          Copy-Item target/release/dhun-local-helper.exe dist-helper-win/
+          Copy-Item packaging/windows/*.ps1 dist-helper-win/
+          Copy-Item packaging/windows/*.vbs dist-helper-win/
+          Copy-Item docs/LOCAL_HELPER_INSTALL.md dist-helper-win/
+      - name: Build one-click installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc packaging/windows/dhun-helper-setup.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DHUN-Local-Helper-Setup-Windows-x86_64
+          path: dist-installer-win/DHUN-Local-Helper-Setup.exe
+          if-no-files-found: error
+      - name: Publish to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-installer-win/DHUN-Local-Helper-Setup.exe
+          generate_release_notes: true
+
+  linux-helper:
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system libraries
+        run: >
+          sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libssl-dev
+          libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: cargo build --manifest-path src-tauri/Cargo.toml --release --bin dhun-local-helper
+      - name: Package
+        run: |
+          mkdir -p dist-helper-linux
+          cp target/release/dhun-local-helper dist-helper-linux/
+          cp packaging/unix/*.sh dist-helper-linux/
+          cp docs/LOCAL_HELPER_INSTALL.md dist-helper-linux/
+          tar -C dist-helper-linux -czf dhun-local-helper-linux-x86_64.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dhun-local-helper-linux-x86_64
+          path: dhun-local-helper-linux-x86_64.tar.gz
+          if-no-files-found: error
+      - name: Publish to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dhun-local-helper-linux-x86_64.tar.gz

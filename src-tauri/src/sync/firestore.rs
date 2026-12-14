@@ -608,10 +608,11 @@ pub fn to_firestore_document(
         json!({ "stringValue": song.processing_status.as_deref().unwrap_or("analyzed") }),
     );
 
-    let mut source_urls_vals = vec![json!({ "stringValue": song.source_url })];
-    if let Some(vid) = video_id {
-        source_urls_vals.push(json!({ "stringValue": format!("youtube:{}", vid) }));
-    }
+    let source_urls_vals: Vec<serde_json::Value> =
+        catalogue_source_urls(&song.source_url, video_id.as_deref())
+            .into_iter()
+            .map(|u| json!({ "stringValue": u }))
+            .collect();
     fields.insert(
         "source_urls".to_string(),
         json!({ "arrayValue": { "values": source_urls_vals } }),
@@ -785,5 +786,83 @@ mod tests {
         assert_eq!(meta.camelot_key.as_deref(), Some("4A"));
         assert_eq!(meta.genre_tags.len(), 2);
         assert_eq!(meta.processing_status, "analyzed");
+    }
+}
+
+fn is_youtube_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Mirrors `isValidSourceUrl` in `firestore.rules` exactly: only canonical YouTube references may be
+/// stored in the shared catalogue. Anything else (direct media mirrors, local paths, other hosts)
+/// would be rejected by the rules and fail the whole document sync, so it is omitted instead.
+pub(crate) fn is_rules_compliant_source_url(url: &str) -> bool {
+    if let Some(id) = url.strip_prefix("youtube:") {
+        return is_youtube_id(id);
+    }
+    if let Some(id) = url.strip_prefix("https://youtu.be/") {
+        return is_youtube_id(id);
+    }
+    for host in ["https://www.youtube.com/watch?v=", "https://m.youtube.com/watch?v=", "https://music.youtube.com/watch?v=", "https://youtube.com/watch?v="] {
+        if let Some(id) = url.strip_prefix(host) {
+            return is_youtube_id(id);
+        }
+    }
+    false
+}
+
+/// Source URLs to publish for a song: the primary URL (if compliant) plus a `youtube:<id>` alias.
+pub(crate) fn catalogue_source_urls(source_url: &str, video_id: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if is_rules_compliant_source_url(source_url) {
+        out.push(source_url.to_string());
+    }
+    if let Some(vid) = video_id {
+        let alias = format!("youtube:{vid}");
+        if is_rules_compliant_source_url(&alias) && !out.contains(&alias) {
+            out.push(alias);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod source_url_rule_tests {
+    use super::{catalogue_source_urls, is_rules_compliant_source_url as ok};
+
+    #[test]
+    fn accepts_the_forms_the_client_actually_writes() {
+        assert!(ok("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(ok("https://music.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(ok("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(ok("youtube:dQw4w9WgXcQ"));
+    }
+
+    #[test]
+    fn rejects_everything_the_rules_reject() {
+        assert!(!ok("http://127.0.0.1/x.mp3"));
+        assert!(!ok("https://evil.com/watch?v=dQw4w9WgXcQ"));
+        assert!(!ok("https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ"));
+        assert!(!ok("https://www.youtube.com/watch?v=short"));
+        assert!(!ok("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1"));
+        assert!(!ok("youtube:dQw4w9WgXcQextra"));
+        assert!(!ok("file:///etc/passwd"));
+        assert!(!ok(""));
+    }
+
+    #[test]
+    fn non_youtube_primary_is_omitted_not_sent() {
+        assert_eq!(catalogue_source_urls("https://cdn.example.com/a.mp3", None), Vec::<String>::new());
+        assert_eq!(
+            catalogue_source_urls("https://cdn.example.com/a.mp3", Some("dQw4w9WgXcQ")),
+            vec!["youtube:dQw4w9WgXcQ".to_string()]
+        );
+    }
+
+    #[test]
+    fn compliant_primary_plus_alias_and_no_duplicates() {
+        let v = catalogue_source_urls("https://www.youtube.com/watch?v=dQw4w9WgXcQ", Some("dQw4w9WgXcQ"));
+        assert_eq!(v, vec!["https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(), "youtube:dQw4w9WgXcQ".to_string()]);
+        assert!(catalogue_source_urls("youtube:dQw4w9WgXcQ", Some("dQw4w9WgXcQ")).len() == 1);
     }
 }

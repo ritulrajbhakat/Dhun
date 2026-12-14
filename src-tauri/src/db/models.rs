@@ -588,7 +588,7 @@ pub struct SyncStatusOverview {
 // Local Party Helper & Global Shared Song Metadata Catalogue Models
 // ========================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LocalPartyRoom {
     pub room_id: String,
     pub room_code: String,

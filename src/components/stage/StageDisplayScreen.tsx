@@ -5,6 +5,8 @@ import { AnimatedDjCharacter } from './AnimatedDjCharacter';
 import { FourDimensionDiagnosticsPanel } from './FourDimensionDiagnosticsPanel';
 import { webAudioEngine } from '../../audio/WebAudioEngine';
 import { TrackArtwork } from '../common/TrackArtwork';
+import { HELPER_DOWNLOAD_URL } from '../../config';
+import { svgToSafeDataUri } from '../../utils/safeSvg';
 import { DjLevel } from '../../types';
 import {
   Play,
@@ -189,9 +191,7 @@ export const StageDisplayScreen: React.FC = () => {
   const [submitFeedback, setSubmitFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
-  const helperInstallerUrl =
-    ((import.meta as any).env?.VITE_HELPER_DOWNLOAD_URL as string | undefined) ||
-    'https://github.com/ritulrajbhakat/Dhun/actions';
+  const helperInstallerUrl = HELPER_DOWNLOAD_URL;
 
   const handleLaunchHelperProtocol = () => {
     setLaunchingHelper(true);
@@ -848,10 +848,9 @@ export const StageDisplayScreen: React.FC = () => {
           <div className={`${showMobileQr ? 'flex' : 'hidden'} sm:flex flex-col items-center w-full mt-2 sm:mt-0`}>
             {activeRoom && activeRoom.status !== 'closed' && lanReachable && qrSvg ? (
               <>
-                <div
-                  className="w-28 h-28 md:w-32 md:h-32 lg:w-36 lg:h-36 bg-white p-2 rounded-2xl shadow-inner flex items-center justify-center mb-2 overflow-hidden [&>svg]:w-full [&>svg]:h-full"
-                  dangerouslySetInnerHTML={{ __html: qrSvg }}
-                />
+                <div className="w-28 h-28 md:w-32 md:h-32 lg:w-36 lg:h-36 bg-white p-2 rounded-2xl shadow-inner flex items-center justify-center mb-2 overflow-hidden">
+                  <img src={svgToSafeDataUri(qrSvg)} alt="QR code: scan to request songs" className="w-full h-full" />
+                </div>
                 <p className="text-xs font-black tracking-wide text-white uppercase drop-shadow">
                   SCAN TO REQUEST
                 </p>

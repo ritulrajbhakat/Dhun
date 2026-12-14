@@ -47,7 +47,7 @@ pub struct AuthorizedStreamProof {
     pub expected_sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LocalAnalysisResult {
     pub duration_ms: i64,
     pub original_bpm: f64,
@@ -234,19 +234,13 @@ pub async fn stage_3_authorized_acquisition(
         );
     }
 
-    if let Ok((loopback_file_url, loopback_addr)) =
-        crate::library::resolver::validate_loopback_resolver_url(&proof.direct_https_audio_url)
-    {
-        return crate::library::resolver::fetch_and_ingest_loopback_audio(
-            parsed,
-            &loopback_file_url,
-            loopback_addr,
+    // SECURITY: see `download_authorized_proof`; submitted proofs must never target loopback.
+    if crate::library::resolver::validate_loopback_resolver_url(&proof.direct_https_audio_url).is_ok() {
+        return (
+            AcquisitionStatus::Failed,
+            "Submitted authorized streams may not point at loopback/local services.".to_string(),
             None,
-            proof.expected_sha256.as_deref(),
-            downloader.cache_dir(),
-            db,
-        )
-        .await;
+        );
     }
 
     let safe_name = format!("auth_{}", parsed.video_id);

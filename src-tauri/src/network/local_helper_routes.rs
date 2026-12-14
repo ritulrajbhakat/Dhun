@@ -204,9 +204,63 @@ pub fn hash_secret(token: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Rate-limit keys for join attempts: per-(ip, room) plus a room-independent per-ip bucket.
+fn join_rate_keys(client_ip: &str, room_id: &str) -> [String; 2] {
+    [format!("join:{client_ip}:{room_id}"), format!("join-ip:{client_ip}")]
+}
+
+#[cfg(test)]
+mod join_rate_key_tests {
+    use super::join_rate_keys;
+    use crate::network::rate_limit::RateLimiter;
+
+    #[test]
+    fn ip_bucket_is_shared_across_room_ids() {
+        let a = join_rate_keys("192.168.1.9", "rm_aaaaaaaaaaaa");
+        let b = join_rate_keys("192.168.1.9", "rm_bbbbbbbbbbbb");
+        assert_ne!(a[0], b[0], "room buckets differ");
+        assert_eq!(a[1], b[1], "the per-ip bucket must not depend on the room id");
+    }
+
+    #[test]
+    fn inventing_room_ids_cannot_bypass_the_limiter() {
+        let rl = RateLimiter::new(15, 60);
+        let mut allowed = 0;
+        for i in 0..200 {
+            let keys = join_rate_keys("10.0.0.5", &format!("rm_{i:012}"));
+            if keys.iter().all(|k| rl.check_and_record(k)) {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, 15, "200 attempts across 200 fake rooms must still be capped at 15");
+    }
+}
+
+/// Unambiguous alphabet (no 0/O/1/I): 32 symbols => 5 bits each, so 6 chars = 30 bits
+/// (previously 4 hex chars = 16 bits, trivially guessable).
+const ROOM_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
 fn generate_room_code() -> String {
-    let raw = Uuid::new_v4().to_string().replace('-', "").to_uppercase();
-    format!("DHUN-{}", &raw[..4])
+    let bytes = *Uuid::new_v4().as_bytes();
+    let code: String = bytes[..6]
+        .iter()
+        .map(|b| ROOM_CODE_ALPHABET[(*b & 0x1F) as usize] as char) // 256 % 32 == 0 => unbiased
+        .collect();
+    format!("DHUN-{code}")
+}
+
+#[cfg(test)]
+mod room_code_tests {
+    use super::generate_room_code;
+
+    #[test]
+    fn room_code_has_expected_shape_and_entropy() {
+        let a = generate_room_code();
+        assert_eq!(a.len(), "DHUN-".len() + 6);
+        assert!(a["DHUN-".len()..].chars().all(|c| "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(c)));
+        let uniq: std::collections::HashSet<_> = (0..500).map(|_| generate_room_code()).collect();
+        assert!(uniq.len() > 495, "codes should be effectively unique, got {}", uniq.len());
+    }
 }
 
 fn extract_token(headers: &HeaderMap, header_name: &str) -> Option<String> {
@@ -293,6 +347,103 @@ fn verify_guest_token(
 
 /// Middleware enforcing LAN IP isolation, DNS rebinding protection, and Private Network Access headers
 /// so the HTTPS Vercel host frontend can communicate securely with `http://127.0.0.1:<port>`.
+/// Exact production frontend origins that may talk to the helper. Preview
+/// deployments or other hosts must be listed explicitly in `allowed_frontend_origins`.
+const BUILTIN_ALLOWED_ORIGINS: &[&str] = &[
+    "https://dhun-gamma.vercel.app",
+    "https://ritulrajbhakat.github.io",
+];
+
+/// Splits a browser `Origin` value into `(scheme, host, port)`. Rejects anything
+/// that is not a bare origin (paths, userinfo, queries, whitespace).
+fn parse_origin(origin: &str) -> Option<(String, String, Option<u16>)> {
+    let origin = origin.trim();
+    let (scheme, rest) = origin.split_once("://")?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if rest.is_empty() || rest.contains(|c: char| matches!(c, '/' | '@' | '?' | '#' | '\\') || c.is_whitespace()) {
+        return None;
+    }
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) if !rest.ends_with(']') => (h, Some(p.parse::<u16>().ok()?)),
+        _ => (rest, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), port))
+}
+
+/// Exact-match origin policy. Unlike the previous prefix/suffix checks this cannot be
+/// satisfied by `http://localhost.evil.com` or by an arbitrary `*.vercel.app` site.
+pub(crate) fn is_origin_allowed(origin: &str, lan_ip: Option<&str>, extra_allowed: &[String]) -> bool {
+    let Some((scheme, host, port)) = parse_origin(origin) else {
+        return false;
+    };
+    // Local development / the desktop shell: any port on loopback over http.
+    if scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "[::1]") {
+        return true;
+    }
+    // Guest portal served from the host's own LAN address.
+    if scheme == "http" {
+        if let Some(lan) = lan_ip {
+            if host == lan.to_ascii_lowercase() {
+                return true;
+            }
+        }
+    }
+    let normalized = match port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    };
+    BUILTIN_ALLOWED_ORIGINS.iter().any(|a| a.eq_ignore_ascii_case(&normalized))
+        || extra_allowed.iter().any(|a| a.trim_end_matches('/').eq_ignore_ascii_case(&normalized))
+}
+
+#[cfg(test)]
+mod origin_policy_tests {
+    use super::is_origin_allowed;
+
+    fn ok(o: &str) -> bool { is_origin_allowed(o, Some("192.168.1.20"), &[]) }
+
+    #[test]
+    fn allows_legitimate_origins() {
+        assert!(ok("https://dhun-gamma.vercel.app"));
+        assert!(ok("http://localhost:5173"));
+        assert!(ok("http://127.0.0.1:47821"));
+        assert!(ok("http://192.168.1.20:47821"));
+        assert!(ok("https://ritulrajbhakat.github.io"));
+    }
+
+    #[test]
+    fn rejects_prefix_and_suffix_bypasses() {
+        assert!(!ok("http://localhost.evil.com"));
+        assert!(!ok("http://127.0.0.1.evil.com"));
+        assert!(!ok("https://ritulrajbhakat.github.io.evil.com"));
+        assert!(!ok("https://evil.vercel.app"));
+        assert!(!ok("https://dhun-gamma.vercel.app.evil.com"));
+        assert!(!ok("http://192.168.1.200:47821"), "prefix of LAN ip must not match");
+    }
+
+    #[test]
+    fn rejects_malformed_origins() {
+        assert!(!ok("null"));
+        assert!(!ok(""));
+        assert!(!ok("https://user@dhun-gamma.vercel.app"));
+        assert!(!ok("https://dhun-gamma.vercel.app/path"));
+        assert!(!ok("ftp://localhost"));
+        assert!(!ok("http://localhost:notaport"));
+    }
+
+    #[test]
+    fn honours_explicit_extra_origins_exactly() {
+        let extra = vec!["https://preview-1.vercel.app".to_string()];
+        assert!(is_origin_allowed("https://preview-1.vercel.app", None, &extra));
+        assert!(!is_origin_allowed("https://preview-2.vercel.app", None, &extra));
+    }
+}
+
 pub async fn local_security_and_cors_middleware(
     State(state): State<Arc<LocalHelperState>>,
     req: Request<Body>,
@@ -315,22 +466,10 @@ pub async fn local_security_and_cors_middleware(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let origin_allowed = origin_header.as_deref().map(|orig| {
-        let lower = orig.to_lowercase();
-        if lower.starts_with("http://localhost")
-            || lower.starts_with("http://127.0.0.1")
-            || lower.starts_with("https://ritulrajbhakat.github.io")
-            || lower.ends_with(".vercel.app")
-        {
-            return true;
-        }
-        if let Some(ref lan) = lan_ip_now {
-            if lower.starts_with(&format!("http://{}", lan)) {
-                return true;
-            }
-        }
-        state.allowed_frontend_origins.iter().any(|allowed| allowed.eq_ignore_ascii_case(orig))
-    }).unwrap_or(false);
+    let origin_allowed = origin_header
+        .as_deref()
+        .map(|orig| is_origin_allowed(orig, lan_ip_now.as_deref(), &state.allowed_frontend_origins))
+        .unwrap_or(false);
 
     // Handle CORS & Chrome Private Network Access (PNA) preflight
     if req.method() == Method::OPTIONS {
@@ -382,7 +521,7 @@ pub async fn local_security_and_cors_middleware(
 // Request / Response DTOs
 // ============================================================================
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 pub struct CreateLocalRoomRequest {
     pub party_name: String,
     pub dj_level: Option<i32>,
@@ -601,7 +740,7 @@ pub struct DjEvaluationResponse {
     pub transition_style: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 pub struct PlaybackEventRequest {
     pub submission_id: String,
     pub event: String, // 'prepared' | 'playing' | 'played' | 'decode_failed'
@@ -1704,13 +1843,7 @@ pub fn seed_room_tracks_internal(
         if let Ok(d) = crate::library::resolver_process::discover_resolver_dir() {
             dirs.push(d.join("cache"));
         }
-        dirs.push(std::path::PathBuf::from("resolver-service/cache"));
-        dirs.push(std::path::PathBuf::from("dhun/resolver-service/cache"));
         dirs.push(state.cache_manager.cache_dir().to_path_buf());
-        dirs.push(std::path::PathBuf::from("dhun_temp_cache"));
-        dirs.push(std::path::PathBuf::from("dhun/dhun_temp_cache"));
-        dirs.push(std::path::PathBuf::from("mock_audio"));
-        dirs.push(std::path::PathBuf::from("dhun/mock_audio"));
         dirs
     };
 
@@ -2951,6 +3084,20 @@ pub async fn guest_join_local_room(
         ));
     }
 
+    // Count EVERY attempt (valid or not) before checking credentials, otherwise failed
+    // guesses of the room code would never be rate limited.
+    let client_ip = addr.ip().to_string();
+    // Two buckets: one per (ip, room) and one per ip across ALL rooms, so inventing room ids
+    // cannot be used to obtain unlimited fresh buckets.
+    let rate_keys = join_rate_keys(&client_ip, &room_id);
+    let limited = !rate_keys.iter().all(|k| state.rate_limiter.check_and_record(k));
+    if limited {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many join attempts. Please wait a moment.".to_string(),
+        ));
+    }
+
     // Room ID alone is NEVER trusted as authentication!
     let token_valid = req
         .room_access_token
@@ -2975,15 +3122,6 @@ pub async fn guest_join_local_room(
         return Err((
             StatusCode::BAD_REQUEST,
             "Nickname must be between 1 and 40 characters.".to_string(),
-        ));
-    }
-
-    let client_ip = addr.ip().to_string();
-    let rate_key = format!("join:{}:{}", client_ip, room_id);
-    if !state.rate_limiter.check_and_record(&rate_key) {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many join attempts. Please wait a moment.".to_string(),
         ));
     }
 
@@ -3567,7 +3705,7 @@ pub async fn serve_lan_guest_portal(
     <label>Your Name / आपका नाम</label>
     <input id="nickInput" type="text" placeholder="Enter your name (e.g. Riya)" maxlength="40" />
     <label id="codeLabel" style="display:none;">Room Code</label>
-    <input id="codeInput" type="text" placeholder="e.g. DHUN-4K9P" style="display:none;" />
+    <input id="codeInput" type="text" placeholder="e.g. DHUN-4K9P2A" maxlength="12" autocapitalize="characters" style="display:none;" />
     <button id="joinBtn">Join Local Party Room</button>
     <div id="joinMsg" class="msg"></div>
   </div>

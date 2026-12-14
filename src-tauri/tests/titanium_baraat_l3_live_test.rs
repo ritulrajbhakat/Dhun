@@ -8,6 +8,7 @@ use dhun_lib::dj::selector::{build_dj_recommendations, evaluate_submission_dj_in
 use dhun_lib::sync::firestore::{from_firestore_document, FirestoreClient, FirestoreConfig};
 
 #[tokio::test]
+#[ignore = "needs live Firebase credentials or local audio fixtures; run with `cargo test -- --ignored`"]
 async fn test_titanium_baraat_l3_live_firestore_recommendation() {
     println!("\n==================================================================");
     println!("DHUN — LIVE FIRESTORE TO DJ RECOMMENDATION TEST");
@@ -208,7 +209,7 @@ async fn test_titanium_baraat_l3_live_firestore_recommendation() {
         local_cache_path: None,
         cache_id: Some("cache_titanium".to_string()),
         created_at: titanium_meta.created_at,
-        updated_at: titanium_meta.updated_at,
+        updated_at: titanium_meta.updated_at, ..Default::default()
     };
 
     let mut candidate_submissions = Vec::with_capacity(canonical_candidates.len());
@@ -259,7 +260,7 @@ async fn test_titanium_baraat_l3_live_firestore_recommendation() {
             local_cache_path: None,
             cache_id: Some(format!("cache_{}", doc_id)),
             created_at: cand_meta.created_at,
-            updated_at: cand_meta.updated_at,
+            updated_at: cand_meta.updated_at, ..Default::default()
         };
         candidate_submissions.push(sub);
     }

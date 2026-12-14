@@ -65,3 +65,14 @@ Thumbs.db
 .DS_Store
 
 dist/
+
+# Generated / local-only artifacts
+ingestion_state.json
+payload_*.json
+scratch_*
+*.db
+resolver-service/cache/
+resolver-service/.venv/
+dist-installer-win/
+dist-helper-*/
+src-tauri/gen/schemas/linux-schema.json
