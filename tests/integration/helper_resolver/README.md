@@ -24,6 +24,5 @@ tests/integration/helper_resolver/run.sh           # prints commands + exit code
 ```
 `DHUN_HELPER_BIN` overrides the binary path. Evidence (logs, recorded traffic, junit) lands in `_artifacts/`.
 
-## Known defect tracked here (strict xfail)
-`test_failed_acquisitions_do_not_queue_placeholder_catalogue_metadata`: the intake worker calls Stage 6 unconditionally, so failed
-acquisitions queue placeholder metadata once per retry. When fixed, the strict xfail will start failing - remove the marker then.
+## Regression coverage: failed acquisitions & placeholder metadata
+`test_failed_acquisitions_do_not_queue_placeholder_catalogue_metadata` verifies that failed audio acquisitions do not call `stage_6_sync_metadata_only` or queue placeholder metadata entries in the sync outbox.

@@ -191,9 +191,7 @@ def test_malformed_or_hostile_resolver_responses_never_create_cache_entries(stac
     assert stack.faulty.audio_files() == []
 
 
-# ------------------------------------------------------------------ known defect found by this test (production code NOT changed)
-@pytest.mark.xfail(strict=True, reason="KNOWN DEFECT: local_helper_routes.rs:1181 calls stage_6_sync_metadata_only unconditionally, so failed "
-                   "acquisitions queue placeholder catalogue metadata ('YouTube Track (<id>)', no BPM), once per retry.")
+# ------------------------------------------------------------------ 5c. failed acquisitions never queue placeholder metadata
 def test_failed_acquisitions_do_not_queue_placeholder_catalogue_metadata(stack, fail_runs):
     stubs = [o for o in stack.good.outbox() if o["_entity_id"] in (ERR, GARB, TINY) and o.get("original_bpm") is None]
     assert stubs == [], f"{len(stubs)} placeholder entries queued for failed acquisitions"

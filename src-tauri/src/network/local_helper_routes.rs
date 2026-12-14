@@ -263,6 +263,66 @@ mod room_code_tests {
     }
 }
 
+/// Only enqueue metadata-only global catalogue sync once authorized audio is cached and locally
+/// analyzed/verified (with measured BPM), never for failed acquisitions or placeholder metadata.
+pub(crate) fn should_sync_catalogue_metadata(
+    acq_status: &AcquisitionStatus,
+    metadata: &GlobalSongMetadata,
+) -> bool {
+    *acq_status == AcquisitionStatus::CachedAuthorized
+        && matches!(metadata.processing_status.as_str(), "analyzed" | "verified")
+        && metadata.original_bpm.is_some()
+        && metadata.duration_ms > 0
+}
+
+#[cfg(test)]
+mod stage6_metadata_sync_gate_tests {
+    use super::*;
+
+    #[test]
+    fn skips_failed_acquisitions_and_placeholder_metadata() {
+        let mut meta = GlobalSongMetadata {
+            song_id: "gsng_test".to_string(),
+            canonical_fingerprint: "fp_test".to_string(),
+            title: "YouTube Track (bbbbbbbbER2)".to_string(),
+            artist: "YouTube".to_string(),
+            version_tag: "original".to_string(),
+            duration_ms: 0,
+            original_bpm: None,
+            half_time_bpm: None,
+            double_time_bpm: None,
+            bpm_confidence: None,
+            musical_key: None,
+            camelot_key: None,
+            key_confidence: None,
+            beat_grid_json: None,
+            phrase_markers_json: None,
+            overall_energy: None,
+            danceability: None,
+            genre_tags: vec![],
+            mood_tags: vec![],
+            analysis_version: 1,
+            analysis_confidence: 0.0,
+            processing_status: "metadata_only".to_string(),
+            source_urls: vec![],
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert!(!should_sync_catalogue_metadata(&AcquisitionStatus::Failed, &meta));
+        assert!(!should_sync_catalogue_metadata(&AcquisitionStatus::RestrictedByProvider, &meta));
+        assert!(!should_sync_catalogue_metadata(&AcquisitionStatus::CachedAuthorized, &meta));
+
+        meta.duration_ms = 16_000;
+        meta.original_bpm = Some(120.0);
+        meta.processing_status = "analyzed".to_string();
+        assert!(!should_sync_catalogue_metadata(&AcquisitionStatus::Failed, &meta));
+        assert!(should_sync_catalogue_metadata(&AcquisitionStatus::CachedAuthorized, &meta));
+
+        meta.processing_status = "verified".to_string();
+        assert!(should_sync_catalogue_metadata(&AcquisitionStatus::CachedAuthorized, &meta));
+    }
+}
+
 fn extract_token(headers: &HeaderMap, header_name: &str) -> Option<String> {
     if let Some(auth) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         let trimmed = auth.trim();
@@ -1178,7 +1238,9 @@ pub async fn process_single_intake_job(state: &LocalHelperState, job: &Submissio
     }
 
     // Stage 6: Metadata-only sync (offline-safe outbox, zero audio bytes)
-    let _ = stage_6_sync_metadata_only(&parsed, &metadata, &state.sync_manager, &state.db).await;
+    if should_sync_catalogue_metadata(&acq_status, &metadata) {
+        let _ = stage_6_sync_metadata_only(&parsed, &metadata, &state.sync_manager, &state.db).await;
+    }
 
     let final_job_status = if will_retry {
         "received"
