@@ -2999,8 +2999,18 @@ pub async fn get_rolling_queue_handler(
 pub async fn save_or_get_transition_plan(
     State(state): State<Arc<LocalHelperState>>,
     Path(room_id): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(mut plan): Json<PairwiseTransitionPlanRecord>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let lan_ip = state.current_lan_ip();
+    verify_lan_and_host_headers(addr.ip(), &headers, lan_ip.as_deref())?;
+    let room = state
+        .db
+        .get_local_party_room(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Local party room not found.".to_string()))?;
+    verify_host_token(&headers, &room)?; // plans/outcomes are host-owned state; never accept anonymous writes
     if plan.room_id.is_empty() {
         plan.room_id = room_id.clone();
     }
@@ -3061,8 +3071,18 @@ pub async fn save_or_get_transition_plan(
 pub async fn record_transition_outcome_handler(
     State(state): State<Arc<LocalHelperState>>,
     Path(room_id): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(mut outcome): Json<TransitionOutcomeRecord>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let lan_ip = state.current_lan_ip();
+    verify_lan_and_host_headers(addr.ip(), &headers, lan_ip.as_deref())?;
+    let room = state
+        .db
+        .get_local_party_room(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Local party room not found.".to_string()))?;
+    verify_host_token(&headers, &room)?; // plans/outcomes are host-owned state; never accept anonymous writes
     if outcome.room_id.is_empty() {
         outcome.room_id = room_id.clone();
     }
