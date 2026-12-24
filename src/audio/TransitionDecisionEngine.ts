@@ -466,10 +466,20 @@ function classifyMoodRhythm(moodId: string, outGenres: string[], inGenres: strin
 /**
  * Core deterministic DJ Transition Decision Engine.
  */
+export interface PlanOptions {
+  /**
+   * When set, the planner is restricted to an EMERGENCY, non-authoritative safe quick cut (no analysis-driven technique,
+   * no beatmix) scheduled near the end of the outgoing track. Rust owns approved plans; this exists only so playback never
+   * dead-airs when no valid authoritative plan is available.
+   */
+  emergencyReason?: string;
+}
+
 export function planDjTransition(
   outgoing: TrackDecisionInput,
   incoming: TrackDecisionInput,
-  party: PartyDecisionContext
+  party: PartyDecisionContext,
+  options: PlanOptions = {}
 ): TransitionDecisionPlan {
   const policy = party.tempoPolicy || createTempoPolicyForLevel(party.djLevel);
   const remainingSec = Math.max(0, outgoing.durationSec - outgoing.currentPosSec);
@@ -507,9 +517,10 @@ export function planDjTransition(
   );
 
   // Reject transition cleanly when remaining playback time is insufficient (< 1.2s)
-  if (remainingSec < 1.2) {
+  const emergency = options.emergencyReason;
+  if (remainingSec < 1.2 || emergency) {
     return {
-      status: 'rejected',
+      status: emergency ? 'planned' : 'rejected',
       outgoing_track_id: outgoing.trackId,
       outgoing_deck_id: outgoing.deckId,
       incoming_track_id: incoming.trackId,
@@ -556,11 +567,14 @@ export function planDjTransition(
         tension_fill_type: null,
       },
       selected_technique: 'safe_quick_cut',
-      scheduled_execution_sec: outgoing.currentPosSec,
+      scheduled_execution_sec: emergency
+        ? Math.max(outgoing.currentPosSec, outgoing.durationSec - 3.0)
+        : outgoing.currentPosSec,
+      authoritative: false,
       confidence: 0.2,
-      reasons: ['Insufficient remaining playback time (< 1.2s) for a musical transition.'],
+      reasons: [emergency ?? 'Insufficient remaining playback time (< 1.2s) for a musical transition.'],
       rejected_alternatives: [],
-      rejection_reason: 'Insufficient remaining playback time (< 1.2s).',
+      rejection_reason: emergency ? undefined : 'Insufficient remaining playback time (< 1.2s).',
     };
   }
 
@@ -1488,7 +1502,11 @@ export class TransitionTimelineScheduler {
     incoming: TrackDecisionInput,
     party: PartyDecisionContext
   ): TransitionDecisionPlan {
-    const plan = planDjTransition(outgoing, incoming, party);
+    // PRODUCTION FALLBACK ONLY: reached when no valid authoritative (Rust) plan exists. Restricted to a safe quick cut;
+    // full browser-side planning must never approve or execute a transition on its own.
+    const plan = planDjTransition(outgoing, incoming, party, {
+      emergencyReason: 'Emergency fallback: no valid authoritative (Rust) plan; restricted to a non-authoritative safe quick cut.',
+    });
     this.recordDiagnostic(plan);
     if (plan.status === 'planned') {
       this.activePlan = plan;

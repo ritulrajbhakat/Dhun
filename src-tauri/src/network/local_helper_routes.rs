@@ -2983,12 +2983,19 @@ pub async fn veto_room_submission(
 pub async fn get_rolling_queue_handler(
     State(state): State<Arc<LocalHelperState>>,
     Path(room_id): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Result<Json<RollingQueueSnapshot>, (StatusCode, String)> {
     let room = state
         .db
         .get_local_party_room(&room_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Party room not found.".to_string()))?;
+    // NOTE: this GET is STATE-CHANGING (it reconciles the queue and persists Rust plans), so it needs the same
+    // protection as any host write.
+    let lan_ip = state.current_lan_ip();
+    verify_lan_and_host_headers(addr.ip(), &headers, lan_ip.as_deref())?;
+    verify_host_token(&headers, &room)?;
 
     let snapshot = RollingQueueManager::reconcile_rolling_queue(&room_id, &state.db, &room)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -2996,12 +3003,16 @@ pub async fn get_rolling_queue_handler(
     Ok(Json(snapshot))
 }
 
+/// Browser-originated plans are ADVISORY ONLY. Rust is the single approver of pairwise transition plans (see
+/// `RollingQueueManager::sync_rolling_pairwise_plans`); this endpoint validates the claim against Rust's own state and
+/// then returns the approved plan. It NEVER persists the caller's plan: a persisted record would be indistinguishable
+/// from an engine plan (no provenance column) and Rust's reuse logic would adopt it for execution.
 pub async fn save_or_get_transition_plan(
     State(state): State<Arc<LocalHelperState>>,
     Path(room_id): Path<String>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(mut plan): Json<PairwiseTransitionPlanRecord>,
+    Json(plan): Json<PairwiseTransitionPlanRecord>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let lan_ip = state.current_lan_ip();
     verify_lan_and_host_headers(addr.ip(), &headers, lan_ip.as_deref())?;
@@ -3010,62 +3021,79 @@ pub async fn save_or_get_transition_plan(
         .get_local_party_room(&room_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Local party room not found.".to_string()))?;
-    verify_host_token(&headers, &room)?; // plans/outcomes are host-owned state; never accept anonymous writes
-    if plan.room_id.is_empty() {
-        plan.room_id = room_id.clone();
-    }
-    if let Ok(Some(room)) = state.db.get_local_party_room(&room_id) {
-        if plan.mood_id.is_empty() {
-            plan.mood_id = room.primary_mood_id.clone();
-            plan.dj_level = room.dj_level;
-            plan.queue_revision = room.queue_revision.max(1);
-        }
-        if plan.from_audio_fingerprint.is_empty() || plan.to_audio_fingerprint.is_empty() {
-            if let Ok(subs) = state.db.get_local_room_submissions(&room_id) {
-                if let Some(fs) = subs.iter().find(|s| s.id == plan.from_submission_id) {
-                    let ftp = fs
-                        .song_id
-                        .as_deref()
-                        .and_then(|sid| state.db.get_timing_profile_for_song(sid).ok())
-                        .flatten();
-                    plan.from_audio_fingerprint = compute_track_audio_fingerprint(fs, ftp.as_ref());
-                    plan.from_analysis_version = fs
-                        .song_id
-                        .as_deref()
-                        .map(|sid| state.db.get_song_analysis_version(sid))
-                        .unwrap_or(0);
-                }
-                if let Some(ts) = subs.iter().find(|s| s.id == plan.to_submission_id) {
-                    let ttp = ts
-                        .song_id
-                        .as_deref()
-                        .and_then(|sid| state.db.get_timing_profile_for_song(sid).ok())
-                        .flatten();
-                    plan.to_audio_fingerprint = compute_track_audio_fingerprint(ts, ttp.as_ref());
-                    plan.to_analysis_version = ts
-                        .song_id
-                        .as_deref()
-                        .map(|sid| state.db.get_song_analysis_version(sid))
-                        .unwrap_or(0);
-                }
-            }
-        }
-    }
-    plan.superseded = false;
-    state
-        .db
-        .save_pairwise_transition_plan(&plan)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    verify_host_token(&headers, &room)?;
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "plan_id": plan.id,
-        "status": plan.status,
-        "beatmix_ready": plan.beatmix_ready,
-        "fallback_ready": plan.fallback_ready,
-        "transition_executable": plan.transition_executable,
-        "queue_revision": plan.queue_revision
-    })))
+    let subs = state
+        .db
+        .get_local_room_submissions(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let from_sub = subs
+        .iter()
+        .find(|s| s.id == plan.from_submission_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Unknown from_submission_id for this room.".to_string()))?;
+    let to_sub = subs
+        .iter()
+        .find(|s| s.id == plan.to_submission_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Unknown to_submission_id for this room.".to_string()))?;
+
+    let current_revision = room.queue_revision.max(1);
+    if plan.queue_revision != 0 && plan.queue_revision != current_revision {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("Stale or future queue_revision {} (current {}).", plan.queue_revision, current_revision),
+        ));
+    }
+
+    let identity = |s: &LocalRoomSubmission| {
+        let tp = s.song_id.as_deref().and_then(|sid| state.db.get_timing_profile_for_song(sid).ok()).flatten();
+        let ver = s.song_id.as_deref().map(|sid| state.db.get_song_analysis_version(sid)).unwrap_or(0);
+        (compute_track_audio_fingerprint(s, tp.as_ref()), ver)
+    };
+    let (from_fp, from_ver) = identity(from_sub);
+    let (to_fp, to_ver) = identity(to_sub);
+    if (!plan.from_audio_fingerprint.is_empty() && plan.from_audio_fingerprint != from_fp)
+        || (!plan.to_audio_fingerprint.is_empty() && plan.to_audio_fingerprint != to_fp)
+    {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "Audio fingerprint does not match the current track analysis.".to_string()));
+    }
+    if (plan.from_analysis_version != 0 && plan.from_analysis_version != from_ver)
+        || (plan.to_analysis_version != 0 && plan.to_analysis_version != to_ver)
+    {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "Analysis version does not match the current track analysis.".to_string()));
+    }
+
+    // Validated, but still advisory: report Rust's approved plan (if any) and persist nothing.
+    match state.db.get_pairwise_transition_plan(&room_id, &from_sub.id, &to_sub.id) {
+        Ok(Some(approved)) => Ok(Json(serde_json::json!({
+            "success": true, "persisted": false, "authoritative": true, "plan_id": approved.id, "status": approved.status,
+            "beatmix_ready": approved.beatmix_ready, "fallback_ready": approved.fallback_ready,
+            "transition_executable": approved.transition_executable, "queue_revision": approved.queue_revision
+        }))),
+        _ => Ok(Json(serde_json::json!({
+            "success": true, "persisted": false, "authoritative": false, "plan_id": plan.id, "status": "advisory_not_persisted",
+            "beatmix_ready": false, "fallback_ready": false, "transition_executable": false, "queue_revision": current_revision
+        }))),
+    }
+}
+
+/// Range/charset checks for client-reported execution outcomes (what ACTUALLY happened). Techniques become adaptation
+/// keys, so they are restricted to a short snake_case id; numeric fields must be finite and plausible.
+fn validate_outcome_values(o: &TransitionOutcomeRecord) -> Result<(), String> {
+    let technique_ok = |t: &str| !t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !technique_ok(&o.planned_technique) || !technique_ok(&o.actual_technique) {
+        return Err("Technique ids must be 1-64 chars of [a-z0-9_].".to_string());
+    }
+    let in_range = |v: f64, lo: f64, hi: f64| v.is_finite() && v >= lo && v <= hi;
+    let opt_in_range = |v: Option<f64>, lo: f64, hi: f64| v.map_or(true, |x| in_range(x, lo, hi));
+    if !in_range(o.planned_duration_sec, 0.0, 3600.0)
+        || !in_range(o.actual_duration_sec, 0.0, 3600.0)
+        || !opt_in_range(o.planned_execution_sec, 0.0, 100_000.0)
+        || !opt_in_range(o.actual_execution_sec, 0.0, 100_000.0)
+        || !opt_in_range(o.timing_deviation_ms, -600_000.0, 600_000.0)
+    {
+        return Err("Outcome duration/timing values are out of range.".to_string());
+    }
+    Ok(())
 }
 
 pub async fn record_transition_outcome_handler(
@@ -3083,8 +3111,24 @@ pub async fn record_transition_outcome_handler(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Local party room not found.".to_string()))?;
     verify_host_token(&headers, &room)?; // plans/outcomes are host-owned state; never accept anonymous writes
-    if outcome.room_id.is_empty() {
-        outcome.room_id = room_id.clone();
+    // An outcome may only describe THIS room (previously a body room_id was trusted, allowing cross-room attribution).
+    if !outcome.room_id.is_empty() && outcome.room_id != room_id {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "Outcome room_id does not match the room in the URL.".to_string()));
+    }
+    outcome.room_id = room_id.clone();
+    validate_outcome_values(&outcome).map_err(|m| (StatusCode::UNPROCESSABLE_ENTITY, m))?;
+    let subs = state
+        .db
+        .get_local_room_submissions(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    for sid in [&outcome.from_submission_id, &outcome.to_submission_id] {
+        if !subs.iter().any(|s| &s.id == sid) {
+            return Err((StatusCode::NOT_FOUND, "Outcome references a submission that is not in this room.".to_string()));
+        }
+    }
+    // Idempotent: first write wins. A repeated id must not re-record or re-apply the adaptation.
+    if state.db.transition_outcome_exists(&outcome.id).unwrap_or(false) {
+        return Ok(Json(serde_json::json!({ "success": true, "outcome_id": outcome.id, "duplicate": true })));
     }
     if outcome.interrupted && outcome.status == "executed" {
         outcome.status = "interrupted".to_string();
@@ -3133,7 +3177,17 @@ pub async fn record_transition_outcome_handler(
 pub async fn get_room_adaptations_handler(
     State(state): State<Arc<LocalHelperState>>,
     Path(room_id): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<DjPartyAdaptationRecord>>, (StatusCode, String)> {
+    let lan_ip = state.current_lan_ip();
+    verify_lan_and_host_headers(addr.ip(), &headers, lan_ip.as_deref())?;
+    let room = state
+        .db
+        .get_local_party_room(&room_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Local party room not found.".to_string()))?;
+    verify_host_token(&headers, &room)?; // learned preferences are host-private
     let list = state
         .db
         .get_room_adaptations(&room_id, 50)

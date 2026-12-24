@@ -1775,6 +1775,12 @@ impl Database {
     }
 
     /// Records transition execution outcome feedback to adapt future DJ transitions.
+    pub fn transition_outcome_exists(&self, outcome_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM transition_outcomes WHERE id = ?1", [outcome_id], |r| r.get(0))?;
+        Ok(n > 0)
+    }
+
     pub fn record_transition_outcome(&self, outcome: &TransitionOutcomeRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

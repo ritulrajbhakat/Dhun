@@ -277,59 +277,15 @@ export const useDhunStore = create<DhunState>((set, get) => {
     onTransitionPlanned: (plan) => {
       const { activeRoom } = get();
       if (!activeRoom) return;
-      // Authoritative backend plans are already persisted in SQLite by Rust; do not overwrite them
-      // from Web Audio. Only record non-authoritative emergency fallback plans.
+      // Rust is the only approver and persister of transition plans. A plan reaching this point without
+      // `authoritative` is the restricted emergency fallback (a non-authoritative safe cut): it is NOT sent to the
+      // helper as a plan and the browser does not re-derive plan status. What actually executes is recorded separately,
+      // through the outcome path (planned vs. actual), by onTransitionOutcome.
       if (plan.authoritative) {
         return;
       }
-      const beatgridConf = plan.beatgrid_confidence ?? 0.0;
-      const downbeatConf = plan.downbeat_confidence ?? 0.0;
-      const offsetAligned = Math.abs(plan.beat_alignment_offset_sec ?? 1.0) < 0.05;
-      const beatmixSafe =
-        Boolean(plan.meter_compatible) &&
-        plan.bpm_relationship !== 'no_beatmatch' &&
-        beatgridConf >= 0.65 &&
-        (plan.confidence ?? 0.0) >= 0.6;
-      const validCues =
-        Number.isFinite(plan.outgoing_mix_out_sec) &&
-        Number.isFinite(plan.incoming_mix_in_sec) &&
-        plan.duration_sec > 0;
-      const status =
-        plan.status === 'rejected' || !validCues
-          ? 'failed'
-          : beatmixSafe
-            ? 'verified'
-            : 'fallback_required';
-
-      void localHelperClient
-        .savePairwiseTransitionPlan(activeRoom.room_id, {
-          id: `plan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          room_id: activeRoom.room_id,
-          from_submission_id: plan.outgoing_track_id,
-          to_submission_id: plan.incoming_track_id,
-          from_cue_out_sec: plan.outgoing_mix_out_sec,
-          to_cue_in_sec: plan.incoming_mix_in_sec,
-          primary_technique: plan.selected_technique,
-          primary_duration_sec: plan.duration_sec,
-          alternative_techniques_json: JSON.stringify(plan.rejected_alternatives || []),
-          tempo_compatibility: 1.0 - Math.min(1.0, Math.abs(plan.tempo_adjustment_pct) / 100.0),
-          beatgrid_confidence: beatgridConf,
-          downbeat_aligned: downbeatConf >= 0.65 && plan.bpm_relationship !== 'no_beatmatch',
-          beat_phase_aligned: offsetAligned && plan.bpm_relationship !== 'no_beatmatch',
-          transient_aligned: downbeatConf >= 0.7 && offsetAligned && beatgridConf >= 0.7,
-          phrase_compatible: Boolean(plan.meter_compatible),
-          vocal_overlap_safe: plan.vocal_overlap_policy !== 'prohibit',
-          energy_progression: plan.energy_progression || 'stable',
-          confidence: plan.confidence ?? 0.0,
-          is_safe_beatmix: beatmixSafe,
-          fallback_technique: 'safe_quick_cut',
-          status,
-          beatmix_ready: status === 'verified',
-          fallback_ready: status === 'verified' || status === 'fallback_required',
-          transition_executable: status === 'verified' || status === 'fallback_required',
-          created_at: Date.now(),
-        })
-        .catch(logIgnored);
+      // eslint-disable-next-line no-console
+      console.warn('[dhun] emergency fallback transition (no authoritative plan):', plan.selected_technique, plan.reasons?.[0]);
     },
     onTransitionStarted: (_fromDeckId, _fromSubId, toDeckId, toSubId, execution) => {
       const { activeRoom } = get();

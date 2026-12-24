@@ -147,13 +147,15 @@ def stack():
     s.fixture = work / "fixture.mp3"
     subprocess.run([sys.executable, str(SUPPORT / "make_audio.py"), str(s.fixture)], check=True)
     s.fixture_sha, s.fixture_size = sha256_file(s.fixture), s.fixture.stat().st_size
+    s.fixture2 = work / "fixture2.mp3"
+    subprocess.run([sys.executable, str(SUPPORT / "make_audio.py"), str(s.fixture2), "124", "49"], check=True)
     s.control = work / "shim_control.json"
     s.control.write_text("{}")
     s.shim_log, s.rec = work / "shim.jsonl", work / "resolver_traffic.jsonl"
     s.resolver_port = free_port()
     s.resolver_workdir = work / "resolver"
     env = dict(os.environ, DHUN_RESOLVER_API_KEY=KEY, DHUN_E2E_SHIM_CONTROL=str(s.control), DHUN_E2E_SHIM_LOG=str(s.shim_log),
-               DHUN_E2E_AUDIO_FIXTURE=str(s.fixture), PYTHONUNBUFFERED="1")
+               DHUN_E2E_AUDIO_FIXTURE=str(s.fixture), DHUN_E2E_AUDIO_FIXTURE_2=str(s.fixture2), PYTHONUNBUFFERED="1")
     s.resolver = subprocess.Popen([sys.executable, str(SUPPORT / "run_resolver.py"), str(s.resolver_workdir), str(s.resolver_port), str(s.rec)],
                                   env=env, stdout=open(work / "resolver.log", "w"), stderr=subprocess.STDOUT)
     s.resolver_base = f"http://127.0.0.1:{s.resolver_port}"

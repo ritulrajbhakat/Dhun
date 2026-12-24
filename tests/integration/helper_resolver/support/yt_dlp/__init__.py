@@ -51,6 +51,8 @@ class YoutubeDL:
         dest = os.path.join(out_dir, f"{video_id}.mp3")
         if mode == "ok":
             shutil.copyfile(os.environ["DHUN_E2E_AUDIO_FIXTURE"], dest)
+        elif mode == "ok2":  # a second, genuinely different track (124 BPM, different pitch) so the cache cannot dedupe it
+            shutil.copyfile(os.environ["DHUN_E2E_AUDIO_FIXTURE_2"], dest)
         elif mode == "garbage":  # large enough to pass the resolver's size check, but not audio
             with open(dest, "wb") as f:
                 f.write(b"THIS IS NOT AUDIO. " * 600)
