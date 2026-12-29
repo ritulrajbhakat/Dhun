@@ -291,7 +291,7 @@ pub fn get_preset_moods() -> Vec<MoodDefinition> {
                 "four_deck_layer".to_string(),
             ],
             min_transition_beats: 16,
-            max_transition_beats: 32,
+            max_transition_beats: 64,
             recovery_period_bars: 32,
             contrast_tolerance: 0.50,
             subgenre_weights: vec![

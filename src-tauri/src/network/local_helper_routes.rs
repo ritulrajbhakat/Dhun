@@ -56,7 +56,7 @@ use crate::library::pipeline::{
     apply_local_analysis_to_metadata, metadata_has_validated_beatgrid,
     stage_1_validate_and_identify, stage_2_lookup_existing_metadata,
     stage_4_cache_temporary_audio, stage_4_cache_temporary_audio_with_priority,
-    stage_5_local_audio_analysis, stage_6_sync_metadata_only,
+    stage_5_local_audio_analysis, stage_6_sync_metadata_only, strip_to_song_list_only,
     AcquisitionStatus, AuthorizedStreamProof,
 };
 use crate::library::resolver::{
@@ -1237,8 +1237,10 @@ pub async fn process_single_intake_job(state: &LocalHelperState, job: &Submissio
         warn!("Failed to persist async pipeline result for submission {}: {}", current_sub.id, e);
     }
 
-    // Stage 6: Metadata-only sync (offline-safe outbox, zero audio bytes)
-    if should_sync_catalogue_metadata(&acq_status, &metadata) {
+    // Stage 6: Keep computed DSP metadata local by default; upload to cloud catalogue only when explicitly enabled.
+    if std::env::var("DHUN_ENABLE_CLOUD_METADATA_SYNC").as_deref() == Ok("1")
+        && should_sync_catalogue_metadata(&acq_status, &metadata)
+    {
         let _ = stage_6_sync_metadata_only(&parsed, &metadata, &state.sync_manager, &state.db).await;
     }
 
@@ -1958,7 +1960,7 @@ pub fn seed_room_tracks_internal(
     let mut cached_count = 0;
     let mut needs_intake_worker = false;
 
-    for (idx, song) in candidate_songs.into_iter().enumerate() {
+    for (idx, mut song) in candidate_songs.into_iter().enumerate() {
         if newly_seeded >= seed_count {
             break;
         }
@@ -1975,13 +1977,34 @@ pub fn seed_room_tracks_internal(
         let source_url = song.source_urls.first().cloned().unwrap_or_else(|| {
             format!("https://www.youtube.com/watch?v={}", song.song_id)
         });
-        if let Ok(parsed) = stage_1_validate_and_identify(&source_url) {
-            if !existing_vids.insert(parsed.video_id) {
+        let parsed_url_opt = stage_1_validate_and_identify(&source_url).ok();
+        if let Some(ref parsed) = parsed_url_opt {
+            if !existing_vids.insert(parsed.video_id.clone()) {
                 continue;
             }
         }
 
         let existing_audio_opt = find_cached_audio(&song);
+        // Use DB as song-list only for pending tracks, and compute current-version metadata locally for cached audio.
+        if let Some(ref src_audio) = existing_audio_opt {
+            if !metadata_has_validated_beatgrid(&song) {
+                if let Ok(analysis) = stage_5_local_audio_analysis(src_audio, &song.song_id) {
+                    apply_local_analysis_to_metadata(&mut song, &analysis);
+                    let source_pair = parsed_url_opt.as_ref().map(|p| {
+                        (
+                            p.canonical_url.as_str(),
+                            p.provider.as_str(),
+                            p.video_id.as_str(),
+                        )
+                    });
+                    let _ = state.db.upsert_global_song_metadata(&song, source_pair);
+                } else {
+                    strip_to_song_list_only(&mut song);
+                }
+            }
+        } else {
+            strip_to_song_list_only(&mut song);
+        }
         let (priority_tier, is_locked) = match idx {
             0 => (crate::library::cache::CACHE_PRIORITY_PLAYING, true),
             1 | 2 => (crate::library::cache::CACHE_PRIORITY_NEXT_DECK, true),

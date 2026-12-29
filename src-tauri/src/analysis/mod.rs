@@ -78,6 +78,8 @@ pub fn analyze_track_file<P: AsRef<Path>>(track_id: &str, file_path: P) -> Resul
     let beat_timestamps_ms = bg_validation.beat_timestamps_ms;
     let downbeat_timestamps_ms = bg_validation.downbeat_timestamps_ms;
 
+    let (leading_silence_ms, trailing_silence_ms) =
+        BpmDetector::detect_silence_bounds_ms(&decoded.samples, decoded.sample_rate);
     let mut timing_profile = TrackTimingProfile {
         average_bpm: bpm,
         beatgrid_confidence,
@@ -128,6 +130,8 @@ pub fn analyze_track_file<P: AsRef<Path>>(track_id: &str, file_path: P) -> Resul
         onset_agreement_score: bg_validation.onset_agreement_score,
         periodicity_consistency: bg_validation.periodicity_consistency,
         drift_stability_score: bg_validation.drift_stability_score,
+        leading_silence_ms,
+        trailing_silence_ms,
     };
 
     let phrase_markers = phrase_res.phrases;

@@ -83,8 +83,8 @@ export function computeExposureWindowPolicy(
     safeDur < 24.0
       ? Math.max(4.0, Math.min(10.0, safeDur * 0.45))
       : e >= 0.78
-      ? 10.0
-      : 12.0;
+        ? 10.0
+        : 12.0;
   const minHookExposureSec = e >= 0.80 ? 10.0 : e < 0.65 ? 15.0 : 12.0;
   const targetWindowSec = Math.max(120.0, Math.min(150.0, 150.0 - e * 30.0));
   return {
@@ -177,6 +177,23 @@ export interface TrackDecisionInput {
   minHookExposureSec?: number;
   targetWindowSec?: number;
 }
+
+const MOOD_TRANSITION_BEAT_LIMITS: Record<string, [number, number]> = {
+  shaadi: [8, 32],
+  baraat: [4, 8],
+  mehendi: [16, 32],
+  haldi: [8, 16],
+  sangeet: [8, 16],
+  desi_club: [16, 64],
+  punjabi_tashan: [4, 16],
+  garba: [16, 32],
+  dandiya: [8, 16],
+  retro_bollywood: [8, 32],
+  house_party: [8, 16],
+  cocktail_night: [32, 64],
+  festival_mode: [8, 16],
+  international_party: [8, 32],
+};
 
 export interface PartyDecisionContext {
   djLevel: DjLevel;
@@ -482,23 +499,57 @@ export function planDjTransition(
   options: PlanOptions = {}
 ): TransitionDecisionPlan {
   const policy = party.tempoPolicy || createTempoPolicyForLevel(party.djLevel);
-  const remainingSec = Math.max(0, outgoing.durationSec - outgoing.currentPosSec);
+  const outTrailingSilenceSec = Math.min(
+    Math.max(0, outgoing.durationSec * 0.45),
+    Math.max(0, ((outgoing.timingProfile as any)?.trailing_silence_ms ?? 0) / 1000)
+  );
+  const effectiveOutDurationSec = Math.max(1.0, outgoing.durationSec - outTrailingSilenceSec);
+  const inLeadingSilenceSec = Math.min(
+    Math.max(0, incoming.durationSec * 0.30),
+    Math.max(0, ((incoming.timingProfile as any)?.leading_silence_ms ?? 0) / 1000)
+  );
+  const remainingSec = Math.max(0, effectiveOutDurationSec - outgoing.currentPosSec);
   const reasons: string[] = [];
   const rejectedAlternatives: RejectedTechniqueAlternative[] = [];
+  if (outTrailingSilenceSec >= 0.5) {
+    reasons.push(`Trimmed ${outTrailingSilenceSec.toFixed(1)}s trailing silence from outgoing track (active end ${effectiveOutDurationSec.toFixed(1)}s).`);
+  }
 
-  const outConf = outgoing.timingProfile?.beatgrid_confidence ?? (outgoing.bpm ? 0.85 : 0.40);
-  const inConf = incoming.timingProfile?.beatgrid_confidence ?? (incoming.bpm ? 0.85 : 0.40);
+  // Never fabricate high audio-validated confidence when timingProfile is absent or empty.
+  if (!outgoing.timingProfile || !incoming.timingProfile) {
+    reasons.push(
+      'Missing timing profile on one or both tracks — capping beatgrid/BPM/downbeat confidence to unverified baseline; refusing forced beatmatch.'
+    );
+  }
+  const profileBeatgridConf = (t: TrackDecisionInput): number => {
+    const tp = t.timingProfile;
+    if (!tp) return t.bpm ? 0.35 : 0.15;
+    if (
+      (tp as any).beatgrid_validation_tier === 'predicted' &&
+      (
+        !tp.beat_timestamps_ms ||
+        tp.beat_timestamps_ms.length === 0 ||
+        ((tp as any).predicted_beatgrid_ms?.length ?? 0) > 0 ||
+        ((tp as any).onset_agreement_score ?? 0) > 0
+      )
+    ) {
+      return Math.min(tp.beatgrid_confidence, 0.44);
+    }
+    return tp.beatgrid_confidence;
+  };
+  const outConf = profileBeatgridConf(outgoing);
+  const inConf = profileBeatgridConf(incoming);
   const beatgridConfidence = Number(Math.min(outConf, inConf).toFixed(2));
 
-  const outBpmConf = outgoing.timingProfile?.bpm_confidence ?? (outgoing.bpm ? 0.90 : 0.45);
-  const inBpmConf = incoming.timingProfile?.bpm_confidence ?? (incoming.bpm ? 0.90 : 0.45);
+  const outBpmConf = outgoing.timingProfile?.bpm_confidence ?? (outgoing.bpm ? 0.40 : 0.20);
+  const inBpmConf = incoming.timingProfile?.bpm_confidence ?? (incoming.bpm ? 0.40 : 0.20);
   const bpmConfidence = Number(Math.min(outBpmConf, inBpmConf).toFixed(2));
 
-  const downbeatConfidence = outgoing.timingProfile?.downbeat_confidence ?? 0.80;
+  const downbeatConfidence = outgoing.timingProfile?.downbeat_confidence ?? 0.25;
 
-  const outMeter = outgoing.timingProfile?.meter || { beats_per_bar: 4, meter_label: '4/4', confidence: 0.60 };
-  const inMeter = incoming.timingProfile?.meter || { beats_per_bar: 4, meter_label: '4/4', confidence: 0.60 };
-  const meterConfidence = Number(Math.min(outMeter.confidence ?? 0.60, inMeter.confidence ?? 0.60).toFixed(2));
+  const outMeter = outgoing.timingProfile?.meter || { beats_per_bar: 4, meter_label: '4/4', confidence: 0.30 };
+  const inMeter = incoming.timingProfile?.meter || { beats_per_bar: 4, meter_label: '4/4', confidence: 0.30 };
+  const meterConfidence = Number(Math.min(outMeter.confidence ?? 0.30, inMeter.confidence ?? 0.30).toFixed(2));
   const meterUncertain = outMeter.meter_label === 'uncertain' || inMeter.meter_label === 'uncertain';
   // Low confidence meter measurement is never treated as confirmed incompatibility!
   const meterCompatible = meterUncertain ? true : outMeter.beats_per_bar === inMeter.beats_per_bar;
@@ -736,6 +787,11 @@ export function planDjTransition(
   let inVocalAct = 0.25;
   let inEnergy = incoming.overallEnergy ?? 0.7;
 
+  const inTrailingSilenceSec = Math.min(
+    Math.max(0, incoming.durationSec * 0.45),
+    Math.max(0, ((incoming.timingProfile as any)?.trailing_silence_ms ?? 0) / 1000)
+  );
+  const effectiveInDurationSec = Math.max(1.0, incoming.durationSec - inTrailingSilenceSec);
   if (inSections.length > 0) {
     let bestIn: { sec: TrackSectionMarker; sc: number; sType: string; vocalAct: number; energyLevel: number } | null = null;
     for (const raw of inSections) {
@@ -743,7 +799,7 @@ export function planDjTransition(
       const sType = sec.section_type || sec.sectionType || 'intro';
       const startMs = sec.start_ms ?? sec.startMs ?? 0;
       const st = Math.max(0, startMs / 1000);
-      if (incoming.durationSec - st < 12.0 || sType === 'outro') continue;
+      if (effectiveInDurationSec - st < 36.0 || st > effectiveInDurationSec * 0.72 || sType === 'outro') continue;
 
       // CRITICAL: Never cue inside spoken dialogue / comedy skits!
       if (inDialogueEndSec > 0 && st < inDialogueEndSec) continue;
@@ -844,30 +900,30 @@ export function planDjTransition(
   const vocalHandoverType = isRapMelodicPair
     ? 'rap_to_melodic'
     : outHasVocal && inHasVocal
-    ? outIsChorus && inIsChorus
-      ? 'chorus_to_chorus'
-      : moodRhythm.isIndianVocalCentric && (outSectionType === 'verse' || inSectionType === 'verse')
-      ? 'call_and_response'
-      : 'competing_lead_vocals'
-    : outHasVocal && !inHasVocal
-    ? 'vocal_over_instrumental'
-    : !outHasVocal && inHasVocal
-    ? 'instrumental_to_vocal'
-    : 'clean_instrumental';
+      ? outIsChorus && inIsChorus
+        ? 'chorus_to_chorus'
+        : moodRhythm.isIndianVocalCentric && (outSectionType === 'verse' || inSectionType === 'verse')
+          ? 'call_and_response'
+          : 'competing_lead_vocals'
+      : outHasVocal && !inHasVocal
+        ? 'vocal_over_instrumental'
+        : !outHasVocal && inHasVocal
+          ? 'instrumental_to_vocal'
+          : 'clean_instrumental';
 
   const vocalOverlapPolicy = vocalClash
     ? 'avoid_vocal_clash'
     : vocalHandoverType === 'vocal_over_instrumental'
-    ? 'instrumental_under_vocal'
-    : vocalHandoverType === 'instrumental_to_vocal'
-    ? 'instrumental_lift_into_vocal'
-    : vocalHandoverType === 'rap_to_melodic'
-    ? 'rap_melodic_carve'
-    : vocalHandoverType === 'call_and_response'
-    ? 'call_and_response_handover'
-    : bpmDecision.relationship === 'no_beatmatch'
-    ? 'clean_cut_handover'
-    : 'vocal_clear_blend';
+      ? 'instrumental_under_vocal'
+      : vocalHandoverType === 'instrumental_to_vocal'
+        ? 'instrumental_lift_into_vocal'
+        : vocalHandoverType === 'rap_to_melodic'
+          ? 'rap_melodic_carve'
+          : vocalHandoverType === 'call_and_response'
+            ? 'call_and_response_handover'
+            : bpmDecision.relationship === 'no_beatmatch'
+              ? 'clean_cut_handover'
+              : 'vocal_clear_blend';
 
   if (vocalClash) {
     reasons.push('High vocal activity on both decks — enforcing vocal-clash avoidance (clean handover / mid carve).');
@@ -893,25 +949,44 @@ export function planDjTransition(
   const musicalPurpose = (protectingBuild || (activeOut?.section_type === 'chorus' && outSectionType === 'chorus'))
     ? 'protect_hook'
     : energyDelta >= 0.10 || incoming.predictedEnergyDirection === 'boost' || moodRhythm.isBaraatDholProcession || moodRhythm.isFestivalMainstage
-    ? 'build_excitement'
-    : energyDelta <= -0.12 || incoming.predictedEnergyDirection === 'relief' || moodRhythm.isMehendiWarmth
-    ? 'create_breathing_room'
-    : outSectionType === 'breakdown' && (inSectionType === 'drop' || inSectionType === 'peak')
-    ? 'dramatic_drop'
-    : bpmDecision.relationship === 'half_time' || bpmDecision.relationship === 'double_time'
-    ? 'intentional_surprise'
-    : genresConflict && party.djLevel >= 3
-    ? 'smooth_genre_shift'
-    : outSectionType !== inSectionType && !outgoing.isElectronicDance && (incoming.isPercussionHeavy || incoming.isElectronicDance)
-    ? 'introduce_new_groove'
-    : 'preserve_dance_momentum';
+      ? 'build_excitement'
+      : energyDelta <= -0.12 || incoming.predictedEnergyDirection === 'relief' || moodRhythm.isMehendiWarmth
+        ? 'create_breathing_room'
+        : outSectionType === 'breakdown' && (inSectionType === 'drop' || inSectionType === 'peak')
+          ? 'dramatic_drop'
+          : bpmDecision.relationship === 'half_time' || bpmDecision.relationship === 'double_time'
+            ? 'intentional_surprise'
+            : genresConflict && party.djLevel >= 3
+              ? 'smooth_genre_shift'
+              : outSectionType !== inSectionType && !outgoing.isElectronicDance && (incoming.isPercussionHeavy || incoming.isElectronicDance)
+                ? 'introduce_new_groove'
+                : 'preserve_dance_momentum';
 
   const djLevel = party.djLevel ?? (party as any).dj_level ?? 1;
   const recentTechs = party.recentTechniques ?? (party as any).recent_techniques ?? [];
   const recentUsed = (name: string) => recentTechs.slice(0, 2).includes(name);
+  const hasSectionEvidence = (outgoing.sections?.length ?? 0) > 0 && (incoming.sections?.length ?? 0) > 0;
+  const outBpmVal = outgoing.bpm ?? 120;
+  const inBpmVal = incoming.bpm ?? 120;
+  const isDisparateTempoAll = Math.abs(outBpmVal - inBpmVal) / Math.max(outBpmVal, inBpmVal, 1) > 0.08;
 
   let selectedTechnique: DjTechniqueId;
-  if (bpmDecision.relationship === 'no_beatmatch') {
+  if (!hasSectionEvidence) {
+    rejectedAlternatives.push(
+      { technique: 'phrase_long_blend', reason: 'Rejected: missing structural section/phrase evidence — refusing sustained blend blind to track phrasing.' },
+      { technique: 'timed_bass_swap', reason: 'Rejected: missing structural section/phrase evidence — refusing multi-bar bass-swap blend without phrase boundaries.' }
+    );
+    if (djLevel >= 4 && (genresConflict || isDisparateTempoAll || keyCompat < 0.40) && !recentUsed('backspin_cut')) {
+      reasons.push('Missing section/phrase structure — Level 4 crisp vinyl backspin cut.');
+      selectedTechnique = 'backspin_cut';
+    } else if (djLevel >= 3 && !moodRhythm.isPercussionHeavyDhol && Boolean(outgoing.bpm) && Boolean(incoming.bpm)) {
+      reasons.push('Missing section/phrase structure — Level 3+ beat-free echo-out tail avoiding blind multi-bar blend.');
+      selectedTechnique = 'echo_out_blend';
+    } else {
+      reasons.push('Missing section/phrase structure — enforcing safe quick cut instead of blind multi-bar blend.');
+      selectedTechnique = 'safe_quick_cut';
+    }
+  } else if (bpmDecision.relationship === 'no_beatmatch') {
     rejectedAlternatives.push(
       { technique: 'phrase_long_blend', reason: 'Rejected: no reliable beatmatch/meter alignment for multi-bar blend.' },
       { technique: 'timed_bass_swap', reason: 'Rejected: requires beat-locked tempo match.' }
@@ -931,10 +1006,15 @@ export function planDjTransition(
     if (djLevel >= 4 && (genresConflict || isDisparateTempo) && !recentUsed('backspin_cut')) {
       reasons.push('Level 4 dramatic genre/tempo shift without forced pitch stretch: vinyl backspin cut.');
       selectedTechnique = 'backspin_cut';
-    } else if (djLevel >= 3 && !moodRhythm.isPercussionHeavyDhol) {
+    } else if (
+      djLevel >= 3 &&
+      !moodRhythm.isPercussionHeavyDhol &&
+      Boolean(outgoing.bpm) &&
+      Boolean(incoming.bpm)
+    ) {
       reasons.push('Beatmatch unavailable/unsuitable — Level 3+ beat-free echo-out tail into clean incoming drop.');
       selectedTechnique = 'echo_out_blend';
-    } else if (djLevel === 2 && beatgridConfidence >= 0.50 && remainingSec >= 5.0 && !recentUsed('filter_sweep_drop')) {
+    } else if (djLevel === 2 && !isDisparateTempo && beatgridConfidence >= 0.50 && remainingSec >= 5.0 && !recentUsed('filter_sweep_drop')) {
       reasons.push('Level 2 filter sweep drop resolves cleanly into incoming track without tempo clash.');
       selectedTechnique = 'filter_sweep_drop';
     } else if ((djLevel === 1 || djLevel === 2) && !isDisparateTempo && beatgridConfidence >= 0.50 && (remainingSec >= 6.0 || outSectionType === 'outro' || inSectionType === 'intro')) {
@@ -974,8 +1054,8 @@ export function planDjTransition(
       selectedTechnique = moodRhythm.isPercussionHeavyDhol && genresConflict
         ? 'safe_quick_cut'
         : !recentUsed('timed_bass_swap')
-        ? 'timed_bass_swap'
-        : 'filter_sweep_drop';
+          ? 'timed_bass_swap'
+          : 'filter_sweep_drop';
     } else if (djLevel === 3) selectedTechnique = 'echo_out_blend';
     else selectedTechnique = outSectionType === 'breakdown' || energyDelta >= 0.1 ? 'echo_freeze_drop' : 'echo_out_blend';
   } else {
@@ -993,8 +1073,8 @@ export function planDjTransition(
       selectedTechnique = keyCompat >= 0.80 && !recentUsed('timed_bass_swap')
         ? 'timed_bass_swap'
         : !recentUsed('filter_sweep_drop')
-        ? 'filter_sweep_drop'
-        : 'eq3_handover';
+          ? 'filter_sweep_drop'
+          : 'eq3_handover';
     } else if (djLevel === 3) {
       if ((outSectionType === 'breakdown' || energyDelta >= 0.08) && !recentUsed('beat_roll_buildup')) {
         selectedTechnique = 'beat_roll_buildup';
@@ -1008,7 +1088,13 @@ export function planDjTransition(
         selectedTechnique = 'beat_roll_buildup';
       }
     } else {
-      if (keyCompat >= 0.88 && inVocalAct <= 0.45 && !recentUsed('creative_mashup_layer')) {
+      if (keyCompat < 0.40) {
+        rejectedAlternatives.push({
+          technique: 'echo_freeze_drop',
+          reason: 'Rejected: sustained echo wash across severe harmonic clash creates tonal dissonance.',
+        });
+        selectedTechnique = !recentUsed('backspin_cut') ? 'backspin_cut' : 'stutter_gate_drop';
+      } else if (keyCompat >= 0.88 && inVocalAct <= 0.45 && !recentUsed('creative_mashup_layer')) {
         selectedTechnique = 'creative_mashup_layer';
       } else if ((outSectionType === 'breakdown' || energyDelta >= 0.08) && !recentUsed('stutter_gate_drop')) {
         selectedTechnique = 'stutter_gate_drop';
@@ -1044,23 +1130,39 @@ export function planDjTransition(
       moodRhythm.isCocktailLounge
         ? 32
         : moodRhythm.isBaraatDholProcession
-        ? 8
-        : vocalClash || (moodRhythm.isIndianVocalCentric && !moodRhythm.isShaadiRegal) || genresConflict || musicalPurpose === 'build_excitement'
-        ? 8
-        : moodRhythm.isElectronicClub && inVocalAct < 0.35 && musicalPurpose === 'preserve_dance_momentum'
-          ? 32
-          : 16;
+          ? 8
+          : vocalClash || (moodRhythm.isIndianVocalCentric && !moodRhythm.isShaadiRegal) || genresConflict || musicalPurpose === 'build_excitement'
+            ? 8
+            : moodRhythm.isElectronicClub && inVocalAct < 0.35 && musicalPurpose === 'preserve_dance_momentum'
+              ? 32
+              : 16;
   } else if (selectedTechnique === 'phrase_long_blend') {
     rawBeats =
       moodRhythm.isCocktailLounge
         ? 64
         : moodRhythm.isElectronicClub && outVocalAct < 0.3 && inVocalAct < 0.3 && keyCompat >= 0.85
-        ? 64
-        : vocalClash || (moodRhythm.isIndianVocalCentric && !moodRhythm.isShaadiRegal)
-          ? 16
-          : 32;
+          ? 64
+          : vocalClash || (moodRhythm.isIndianVocalCentric && !moodRhythm.isShaadiRegal)
+            ? 16
+            : 32;
   } else if (selectedTechnique === 'four_deck_layer' || selectedTechnique === 'creative_mashup_layer') {
     rawBeats = moodRhythm.isElectronicClub && outVocalAct < 0.35 && inVocalAct < 0.35 ? 64 : 32;
+  }
+
+  // Enforce declared mood min/max transition beat bounds on non-cut overlapping blends
+  const moodLimits = MOOD_TRANSITION_BEAT_LIMITS[(party.moodId || '').toLowerCase()];
+  const isCutTechnique = selectedTechnique === 'safe_quick_cut' || selectedTechnique === 'backspin_cut' || selectedTechnique === 'filter_sweep_drop';
+  if (moodLimits && !isCutTechnique) {
+    const [minBeats, maxBeats] = moodLimits;
+    const allowFloor = hasSectionEvidence && bpmDecision.relationship !== 'no_beatmatch' && !vocalClash && keyCompat >= 0.40;
+    const floored = allowFloor ? Math.max(rawBeats, minBeats) : rawBeats;
+    rawBeats = Math.min(floored, maxBeats);
+  }
+
+  // Guard against sustained harmonic dissonance on severe key clashes (e.g. tritone)
+  if (keyCompat < 0.40 && rawBeats > 8) {
+    reasons.push(`Severe harmonic clash (key compatibility ${keyCompat.toFixed(2)}) — capping transition overlap to 8 beats.`);
+    rawBeats = 8;
   }
 
   // Technique-specific cue refinement:
@@ -1080,10 +1182,36 @@ export function planDjTransition(
     }
   }
 
+  const incomingIsRomanticOrChill = Boolean(
+    incoming.isAcousticBallad ||
+    (incoming.genreTags ?? []).some((g) => ['romantic', 'ballad', 'acoustic', 'sufi', 'chill', 'ghazal', 'lofi'].includes(g.toLowerCase()))
+  );
+  const outgoingIsPartyOrPeak = !outgoing.isAcousticBallad && (
+    Boolean(outgoing.isElectronicDance) ||
+    Boolean(outgoing.isPercussionHeavy) ||
+    outEnergy >= 0.65 ||
+    ['chorus', 'peak', 'drop'].includes(outSectionType)
+  );
+  const balladTransitionNeeded = incomingIsRomanticOrChill && outgoingIsPartyOrPeak && remainingSec >= 4.0;
+  if ((selectedTechnique === 'safe_quick_cut' && outEnergy >= 0.75 && energyDelta <= -0.22 && remainingSec >= 4.0) ||
+    (selectedTechnique === 'safe_quick_cut' && balladTransitionNeeded)) {
+    selectedTechnique = djLevel >= 3
+      ? 'echo_out_blend'
+      : djLevel === 2
+        ? 'filter_sweep_drop'
+        : 'eq3_handover';
+    reasons.push(`Extreme energy/mood drop (party anthem → romantic/low-energy track) — upgrading hard cut to Level ${djLevel}-scoped ${selectedTechnique} into incoming intro.`);
+  }
+  if (balladTransitionNeeded && inMixInSec > 8.0) {
+    inMixInSec = inLeadingSilenceSec;
+    inSectionType = 'intro';
+  }
+  inMixInSec = Math.max(inMixInSec, inLeadingSilenceSec);
+
   const maxFitSec = Math.max(
     0.5,
     Math.min(
-      Math.max(outgoing.durationSec - outMixOutSec, remainingSec * 0.5),
+      Math.max(effectiveOutDurationSec - outMixOutSec, remainingSec * 0.5),
       remainingSec - 0.3,
       (incoming.durationSec - inMixInSec) * 0.45
     )
@@ -1092,18 +1220,29 @@ export function planDjTransition(
   const durationBeats = allowedLengths.find((b) => b <= rawBeats && b * beatSec <= maxFitSec) ?? 4;
   const durationBars = Math.max(1, Math.floor(durationBeats / Math.max(3, beatsPerBar)));
   const musicalDurationSec = Number((durationBeats * beatSec).toFixed(2));
-  const audioCrossfadeSec =
+  const rawCrossfadeSec =
     selectedTechnique === 'safe_quick_cut'
-      ? Math.max(0.25, Math.min(0.50, beatSec * 0.70))
+      ? Math.max(0.20, Math.min(0.28, beatSec * 0.48))
       : selectedTechnique === 'backspin_cut'
         ? Math.max(0.65, Math.min(1.35, beatSec * 2.0))
         : Math.max(0.5, Math.min(maxFitSec, musicalDurationSec));
+  let audioCrossfadeSec = rawCrossfadeSec;
+  if (bpmDecision.relationship === 'no_beatmatch') {
+    const capSec = vocalClash || (outHasVocal && inHasVocal) ? 2.2 : 4.0;
+    if (rawCrossfadeSec > capSec) {
+      reasons.push(`NoBeatmatch wall-clock cap applied (${rawCrossfadeSec.toFixed(2)}s → ${capSec.toFixed(2)}s) to prevent tempo/vocal clash.`);
+      audioCrossfadeSec = capSec;
+    }
+  } else if (vocalClash && selectedTechnique === 'echo_out_blend' && rawCrossfadeSec > 2.5) {
+    reasons.push(`Vocal clash cap applied on echo_out_blend (${rawCrossfadeSec.toFixed(2)}s → 2.50s).`);
+    audioCrossfadeSec = 2.5;
+  }
   const durationSec = audioCrossfadeSec;
 
   // Snap scheduled execution time strictly inside [minEarliestExitSec, maxAllowedExec]
   const maxAllowedExec = Math.max(
     minEarliestExitSec,
-    Math.min(hardMaxExitSec, Math.max(outgoing.currentPosSec, outgoing.durationSec - audioCrossfadeSec))
+    Math.min(hardMaxExitSec, Math.max(outgoing.currentPosSec, effectiveOutDurationSec - audioCrossfadeSec))
   );
   let scheduledExecutionSec = Math.max(
     minEarliestExitSec,
@@ -1112,7 +1251,7 @@ export function planDjTransition(
   let beatAlignmentOffsetSec = 0;
   let snappedDownbeatBeforeCap = false;
 
-  if ((downbeatConfidence >= 0.50 || beatgridConfidence >= 0.50) && outgoing.timingProfile?.downbeat_timestamps_ms?.length) {
+  if ((downbeatConfidence >= 0.50 && beatgridConfidence >= 0.50) && outgoing.timingProfile?.downbeat_timestamps_ms?.length) {
     const targetMs = Math.round(scheduledExecutionSec * 1000);
     const futureDownbeats = outgoing.timingProfile.downbeat_timestamps_ms.filter((ms) => {
       const s = ms / 1000;
@@ -1124,7 +1263,7 @@ export function planDjTransition(
         if (Math.abs(ms - targetMs) < Math.abs(nearest - targetMs)) nearest = ms;
       }
       const snapped = nearest / 1000;
-      if (Math.abs(snapped - scheduledExecutionSec) <= beatSec * 4.0 && snapped + audioCrossfadeSec <= outgoing.durationSec) {
+      if (Math.abs(snapped - scheduledExecutionSec) <= beatSec * 4.0 && snapped + audioCrossfadeSec <= effectiveOutDurationSec) {
         beatAlignmentOffsetSec = Number((snapped - scheduledExecutionSec).toFixed(3));
         scheduledExecutionSec = snapped;
         snappedDownbeatBeforeCap = true;
@@ -1173,7 +1312,7 @@ export function planDjTransition(
     const hookHeard = calculateCumulativeHookExposureSec(verifiedHooks, outCueInSec, scheduledExecutionSec);
     selectedExitReason =
       scheduledExecutionSec - outCueInSec >= exposurePolicy.targetWindowSec * 0.85 &&
-      hookHeard >= exposurePolicy.minHookExposureSec
+        hookHeard >= exposurePolicy.minHookExposureSec
         ? 'phrase_after_hook_and_target'
         : 'phrase_after_verified_hook';
   } else {
@@ -1184,30 +1323,34 @@ export function planDjTransition(
   const midCarveDb = vocalClash || vocalHandoverType === 'competing_lead_vocals' || vocalHandoverType === 'rap_to_melodic' || outgoing.isAcousticBallad
     ? -12
     : vocalHandoverType === 'clean_instrumental'
-    ? -3
-    : outVocalAct >= 0.50 || (outgoing.vocalDensity ?? 0) >= 0.60
-    ? -8
-    : -4;
+      ? -3
+      : outVocalAct >= 0.50 || (outgoing.vocalDensity ?? 0) >= 0.60
+        ? -8
+        : -4;
 
   const bassSwapFrac = ['filter_sweep_drop', 'filtered_buildup_drop', 'beat_roll_buildup', 'stutter_gate_drop'].includes(
     selectedTechnique
   )
     ? 0.86
     : selectedTechnique === 'echo_freeze_drop'
-    ? 0.56
-    : incoming.isPercussionHeavy
-    ? 0.48
-    : 0.50;
+      ? 0.56
+      : incoming.isPercussionHeavy
+        ? 0.48
+        : 0.50;
 
   const [incLowCutFrac, outLowCutFrac, finalMidCarveDb] = durationBeats >= 32
-    ? [0.50, 0.48, Math.min(midCarveDb, -6)]
+    ? [Math.max(bassSwapFrac, 0.48), Math.min(bassSwapFrac - 0.06, keyCompat < 0.50 ? 0.36 : 0.44), Math.min(midCarveDb, -6)]
     : selectedTechnique === 'safe_quick_cut'
-    ? [0, 0.50, midCarveDb]
-    : [
-        incoming.isPercussionHeavy ? 0.44 : 0.48,
-        vocalClash ? 0.40 : incoming.isElectronicDance ? 0.46 : 0.50,
-        midCarveDb,
-      ];
+      ? [0.45, 0.45, midCarveDb]
+      : (() => {
+        const strictOutCut = Math.max(0.30, bassSwapFrac - 0.06);
+        const strictIncCut = Math.min(0.92, Math.max(strictOutCut + 0.02, bassSwapFrac - 0.02));
+        return [
+          strictIncCut,
+          keyCompat < 0.50 ? Math.min(strictOutCut, 0.35) : vocalClash ? Math.min(strictOutCut, 0.40) : strictOutCut,
+          midCarveDb,
+        ];
+      })();
 
   const lookaheadVocalDuckingSec = (inHasVocal || inSectionType === 'intro' || inFirstHookSec > 0)
     ? Math.max(0.40, Math.min(0.90, beatSec))
@@ -1304,14 +1447,14 @@ export function planDjTransition(
       djLevel >= 3 && finalTechnique === 'four_deck_layer'
         ? 2
         : djLevel >= 4 && finalTechnique === 'creative_mashup_layer'
-        ? 2
-        : null,
+          ? 2
+          : null,
     layered_role:
       djLevel >= 3 && finalTechnique === 'four_deck_layer'
         ? 'percussion_groove_layer'
         : djLevel >= 4 && finalTechnique === 'creative_mashup_layer'
-        ? 'vocal_mashup_over_groove'
-        : null,
+          ? 'vocal_mashup_over_groove'
+          : null,
     reasons,
     rejected_alternatives: rejectedAlternatives,
     rejection_reason: null,

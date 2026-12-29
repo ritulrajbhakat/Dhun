@@ -121,7 +121,10 @@ impl PhraseDetector {
         } else {
             0.2
         };
-        let overall_energy = (global_rms * 3.5).clamp(0.15, 0.98);
+        // Log-scale loudness mapping ([-24 dBFS, -4 dBFS] -> [0.15, 0.95]) prevents loud
+        // modern masters (RMS 0.28–0.54) from saturating flatly at 0.98.
+        let global_dbfs = 20.0 * global_rms.max(1e-6).log10();
+        let overall_energy = ((global_dbfs + 24.0) / 20.0).clamp(0.15, 0.95);
 
         // 1-pole filter coefficients:
         // - Sub-bass: < 90 Hz
@@ -225,12 +228,18 @@ impl PhraseDetector {
             let win_side_rms = if n > 0 { (side_sq / n as f64).sqrt() } else { 0.0 };
 
             let center_focus = (win_rms / (win_rms + win_side_rms + 1e-6)).clamp(0.35, 1.0);
+            // Measure vocal-band salience above heavy sub-bass kicks (which otherwise dominate full-mix RMS
+            // and suppress Bollywood/Punjabi singing down to bogus "instrumental" readings).
+            let non_sub_rms = (win_vocal_rms * win_vocal_rms
+                + win_high * win_high
+                + 0.25 * win_bass * win_bass)
+                .sqrt();
             let vocal_band_ratio = if win_rms > 0.015 {
-                (win_vocal_rms / (win_rms + 1e-6)) * center_focus
+                (win_vocal_rms / (non_sub_rms + 1e-6)) * (0.45 + 0.55 * center_focus)
             } else {
                 0.0
             };
-            let vocal_activity = ((vocal_band_ratio - 0.20) * 1.5).clamp(0.0, 1.0);
+            let vocal_activity = ((vocal_band_ratio - 0.34) * 2.1).clamp(0.0, 1.0);
 
             raw_windows.push((
                 cursor_ms.round() as i64,
@@ -455,10 +464,13 @@ impl PhraseDetector {
 
         let main_drop_ms: i64 = phrases
             .iter()
+            .filter(|p| duration_ms < 25_000 || p.start_ms >= 2_500)
             .find(|p| {
                 p.section_type == "drop"
                     || (p.energy_level >= 0.60 && p.bass_energy >= 0.50 && p.sub_bass_energy >= 0.38)
-                    || (p.energy_level >= 0.55 && p.bass_energy >= 0.48 && (p.section_type == "chorus" || p.section_type == "peak" || p.section_type == "groove"))
+                    || (p.energy_level >= 0.55
+                        && p.bass_energy >= 0.48
+                        && (p.section_type == "chorus" || p.section_type == "peak" || p.section_type == "groove"))
             })
             .map(|p| p.start_ms)
             .unwrap_or(mix_in_ms);
@@ -503,5 +515,46 @@ impl PhraseDetector {
             theatrical_alaap_start_ms,
             theatrical_alaap_end_ms,
         }
+    }
+}
+
+#[cfg(test)]
+mod stage_f_phrase_vocal_tests {
+    use super::*;
+
+    #[test]
+    fn vocal_band_ratio_preserves_mid_vocals_under_heavy_sub_bass_and_ignores_opening_tick_drop() {
+        let sr = 44_100u32;
+        let dur_sec = 32usize;
+        let total_frames = sr as usize * dur_sec;
+        let mut samples = vec![0.0f32; total_frames * 2];
+        for f in 0..total_frames {
+            let t = f as f32 / sr as f32;
+            let val = if t < 0.30 {
+                // Brief ambient opening transient (<2.5s)
+                0.28 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+            } else if t < 4.5 {
+                // Quiet intro
+                0.06 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+            } else {
+                // Heavy sub-bass (60 Hz) + clear mid vocal presence (920 Hz)
+                0.75 * (2.0 * std::f32::consts::PI * 60.0 * t).sin()
+                    + 0.36 * (2.0 * std::f32::consts::PI * 920.0 * t).sin()
+            };
+            samples[f * 2] = val;
+            samples[f * 2 + 1] = val;
+        }
+        let res = PhraseDetector::analyze_phrasing_full(
+            &Arc::new(samples),
+            sr,
+            120.0,
+            0,
+            4,
+            (dur_sec as u64) * 1000,
+        );
+        let vocal_phrases = res.phrases.iter().filter(|p| p.vocal_activity >= 0.45).count();
+        assert!(vocal_phrases > 0, "mid vocal must not be drowned out by sub-bass (phrases={:?})", res.phrases.len());
+        assert!(res.has_lead_vocal, "expected has_lead_vocal=true");
+        assert!(res.main_drop_ms >= 2_500, "main_drop_ms ({}) must skip opening 0.3s transient", res.main_drop_ms);
     }
 }

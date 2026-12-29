@@ -212,6 +212,11 @@ pub struct TrackTimingProfile {
     pub periodicity_consistency: f64,
     #[serde(default)]
     pub drift_stability_score: f64,
+    // Stage F Active-Audio Silence Bounds (milliseconds):
+    #[serde(default)]
+    pub leading_silence_ms: i64,
+    #[serde(default)]
+    pub trailing_silence_ms: i64,
 }
 
 fn default_validation_tier_predicted() -> String {
@@ -278,6 +283,8 @@ impl Default for TrackTimingProfile {
             onset_agreement_score: 0.0,
             periodicity_consistency: 0.0,
             drift_stability_score: 0.0,
+            leading_silence_ms: 0,
+            trailing_silence_ms: 0,
         }
     }
 }

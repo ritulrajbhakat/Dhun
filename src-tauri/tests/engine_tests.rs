@@ -5247,7 +5247,42 @@ mod tests {
             assert!(plan_baraat.duration_beats <= 8, "Baraat must enforce fast punchy transition (<= 8 beats)");
             assert_eq!(plan_baraat.musical_purpose, "build_excitement");
 
-            // Cocktail Night Transition
+            // Cocktail Night Transition (requires verified timing profiles for a 32-beat blend)
+            let make_cocktail_timing = |bpm: f64, dur_sec: f64| {
+                let step_ms = (60_000.0 / bpm).round() as i64;
+                let max_ms = (dur_sec * 1000.0) as i64;
+                let mut beats = Vec::new();
+                let mut downbeats = Vec::new();
+                let mut ms = 0i64;
+                let mut idx = 0usize;
+                while ms <= max_ms {
+                    beats.push(ms);
+                    if idx % 4 == 0 {
+                        downbeats.push(ms);
+                    }
+                    ms += step_ms;
+                    idx += 1;
+                }
+                TrackTimingProfile {
+                    average_bpm: bpm,
+                    beatgrid_confidence: 0.92,
+                    bpm_confidence: 0.92,
+                    downbeat_confidence: 0.90,
+                    downbeat_offset_ms: 0,
+                    is_variable_tempo: false,
+                    tempo_drift_bpm: 0.1,
+                    meter: MeterAnalysis {
+                        beats_per_bar: 4,
+                        confidence: 0.95,
+                        meter_label: "4/4".to_string(),
+                    },
+                    tempo_map: Vec::new(),
+                    beat_timestamps_ms: beats,
+                    downbeat_timestamps_ms: downbeats,
+                    beatgrid_validation_tier: "verified_bar_structure".to_string(),
+                    ..Default::default()
+                }
+            };
             let t_cocktail_out = TrackTransitionInput {
                 track_id: "t_c_out".to_string(),
                 deck_id: 0,
@@ -5260,6 +5295,18 @@ mod tests {
                 overall_energy: Some(0.60),
                 genre_tags: vec!["Deep House".to_string()],
                 is_electronic_dance: true,
+                sections: vec![PhraseMarker {
+                    section_type: "groove".to_string(),
+                    start_ms: 0,
+                    end_ms: 170_000,
+                    energy_level: 0.60,
+                    bass_energy: 0.60,
+                    vocal_activity: 0.15,
+                    confidence: 0.90,
+                    bar_index: 0,
+                    ..Default::default()
+                }],
+                timing_profile: Some(make_cocktail_timing(120.0, 170.0)),
                 ..Default::default()
             };
             let t_cocktail_in = TrackTransitionInput {
@@ -5273,6 +5320,18 @@ mod tests {
                 genre_tags: vec!["Deep House".to_string()],
                 is_electronic_dance: true,
                 predicted_energy_direction: Some("sustain".to_string()),
+                sections: vec![PhraseMarker {
+                    section_type: "intro".to_string(),
+                    start_ms: 0,
+                    end_ms: 60_000,
+                    energy_level: 0.58,
+                    bass_energy: 0.55,
+                    vocal_activity: 0.15,
+                    confidence: 0.90,
+                    bar_index: 0,
+                    ..Default::default()
+                }],
+                timing_profile: Some(make_cocktail_timing(121.0, 280.0)),
                 ..Default::default()
             };
             let ctx_cocktail = PartyDecisionContext {

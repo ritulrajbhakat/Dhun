@@ -725,51 +725,97 @@ pub fn plan_dj_transition(
     incoming: &TrackTransitionInput,
     party: &PartyDecisionContext,
 ) -> TransitionDecisionPlan {
-    let remaining_sec = (outgoing.duration_sec - outgoing.current_pos_sec).max(0.0);
+    // Stage F Fix #1: Clamp planning & emergency runway to active audio bounds (not silent tails!)
+    let out_trailing_silence_sec = outgoing
+        .timing_profile
+        .as_ref()
+        .map(|t| (t.trailing_silence_ms.max(0) as f64) / 1000.0)
+        .unwrap_or(0.0)
+        .min((outgoing.duration_sec * 0.45).max(0.0));
+    let effective_out_duration_sec = (outgoing.duration_sec - out_trailing_silence_sec).max(1.0);
+    let in_leading_silence_sec = incoming
+        .timing_profile
+        .as_ref()
+        .map(|t| (t.leading_silence_ms.max(0) as f64) / 1000.0)
+        .unwrap_or(0.0)
+        .min((incoming.duration_sec * 0.30).max(0.0));
+
+    let remaining_sec = (effective_out_duration_sec - outgoing.current_pos_sec).max(0.0);
     let mut reasons: Vec<String> = Vec::new();
     let mut rejected_alternatives = Vec::new();
+    if out_trailing_silence_sec >= 0.5 {
+        reasons.push(format!(
+            "Trimmed {:.1}s trailing silence from outgoing track (active end {:.1}s).",
+            out_trailing_silence_sec, effective_out_duration_sec
+        ));
+    }
 
     // 1. Meter & separate, honest confidence evaluations
-    let out_conf = outgoing
-        .timing_profile
-        .as_ref()
-        .map(|t| t.beatgrid_confidence)
-        .unwrap_or(if outgoing.bpm.is_some() { 0.85 } else { 0.40 });
-    let in_conf = incoming
-        .timing_profile
-        .as_ref()
-        .map(|t| t.beatgrid_confidence)
-        .unwrap_or(if incoming.bpm.is_some() { 0.85 } else { 0.40 });
+    // Never fabricate high audio-validated confidence when timing_profile is absent or empty.
+    let missing_out_profile = outgoing.timing_profile.is_none();
+    let missing_in_profile = incoming.timing_profile.is_none();
+    if missing_out_profile || missing_in_profile {
+        reasons.push(
+            "Missing timing profile on one or both tracks — capping beatgrid/BPM/downbeat confidence to unverified baseline; refusing forced beatmatch.".to_string(),
+        );
+    }
+
+    let profile_beatgrid_conf = |t: &TrackTransitionInput| -> f64 {
+        match t.timing_profile.as_ref() {
+            Some(tp) => {
+                if tp.beat_timestamps_ms.is_empty() && tp.beatgrid_validation_tier == "predicted" {
+                    tp.beatgrid_confidence.min(0.35)
+                } else if tp.beatgrid_validation_tier == "predicted"
+                    && (!tp.predicted_beatgrid_ms.is_empty() || tp.onset_agreement_score > 0.0)
+                {
+                    // Never promote an unvalidated Stage 2+ "predicted" audio profile into beatmix certainty
+                    tp.beatgrid_confidence.min(0.44)
+                } else {
+                    tp.beatgrid_confidence
+                }
+            }
+            None => {
+                if t.bpm.is_some() {
+                    0.35
+                } else {
+                    0.15
+                }
+            }
+        }
+    };
+
+    let out_conf = profile_beatgrid_conf(outgoing);
+    let in_conf = profile_beatgrid_conf(incoming);
     let beatgrid_confidence = ((out_conf.min(in_conf)) * 100.0).round() / 100.0;
 
     let out_bpm_conf = outgoing
         .timing_profile
         .as_ref()
         .map(|t| t.bpm_confidence)
-        .unwrap_or(if outgoing.bpm.is_some() { 0.90 } else { 0.45 });
+        .unwrap_or(if outgoing.bpm.is_some() { 0.40 } else { 0.20 });
     let in_bpm_conf = incoming
         .timing_profile
         .as_ref()
         .map(|t| t.bpm_confidence)
-        .unwrap_or(if incoming.bpm.is_some() { 0.90 } else { 0.45 });
+        .unwrap_or(if incoming.bpm.is_some() { 0.40 } else { 0.20 });
     let bpm_confidence = ((out_bpm_conf.min(in_bpm_conf)) * 100.0).round() / 100.0;
 
     let downbeat_confidence = outgoing
         .timing_profile
         .as_ref()
         .map(|t| t.downbeat_confidence)
-        .unwrap_or(0.80);
+        .unwrap_or(0.25);
 
     let out_meter = outgoing
         .timing_profile
         .as_ref()
         .map(|t| (t.meter.beats_per_bar, t.meter.meter_label.as_str(), t.meter.confidence))
-        .unwrap_or((4, "4/4", 0.60));
+        .unwrap_or((4, "4/4", 0.30));
     let in_meter = incoming
         .timing_profile
         .as_ref()
         .map(|t| (t.meter.beats_per_bar, t.meter.meter_label.as_str(), t.meter.confidence))
-        .unwrap_or((4, "4/4", 0.60));
+        .unwrap_or((4, "4/4", 0.30));
 
     let meter_confidence = ((out_meter.2.min(in_meter.2)) * 100.0).round() / 100.0;
     let meter_uncertain = out_meter.1 == "uncertain" || in_meter.1 == "uncertain";
@@ -801,10 +847,10 @@ pub fn plan_dj_transition(
             outgoing_deck_id: outgoing.deck_id,
             incoming_track_id: incoming.track_id.clone(),
             incoming_deck_id: incoming.deck_id,
-            outgoing_mix_out_sec: outgoing.duration_sec,
-            outgoing_phrase_boundary_sec: outgoing.duration_sec,
-            incoming_mix_in_sec: 0.0,
-            incoming_phrase_boundary_sec: 0.0,
+            outgoing_mix_out_sec: effective_out_duration_sec,
+            outgoing_phrase_boundary_sec: effective_out_duration_sec,
+            incoming_mix_in_sec: in_leading_silence_sec,
+            incoming_phrase_boundary_sec: in_leading_silence_sec,
             outgoing_section_type: "end".to_string(),
             incoming_section_type: "intro".to_string(),
             current_bpm: local_bpm_at_sec(outgoing, outgoing.current_pos_sec),
@@ -875,11 +921,10 @@ pub fn plan_dj_transition(
         .cue_in_sec
         .unwrap_or(0.0)
         .max(0.0)
-        .min((outgoing.duration_sec - 4.0).max(0.0));
+        .min((effective_out_duration_sec - 4.0).max(0.0));
     let min_earliest_exit = ((outgoing.current_pos_sec.max(out_cue_in_sec)) + policy.min_listening_sec)
-        .min((outgoing.duration_sec - 2.0).max(outgoing.current_pos_sec));
-    let hard_max_exit = outgoing
-        .duration_sec
+        .min((effective_out_duration_sec - 2.0).max(outgoing.current_pos_sec));
+    let hard_max_exit = effective_out_duration_sec
         .min(out_cue_in_sec + policy.hard_max_exposure_sec)
         .max(min_earliest_exit);
     let soft_target_exit = hard_max_exit.min(out_cue_in_sec + policy.target_window_sec);
@@ -887,7 +932,7 @@ pub fn plan_dj_transition(
     let verified_hooks = extract_verified_hook_windows(
         &outgoing.sections,
         outgoing.timing_profile.as_ref(),
-        outgoing.duration_sec,
+        effective_out_duration_sec,
     );
     let hook_verified = verified_hooks
         .iter()
@@ -1052,12 +1097,19 @@ pub fn plan_dj_transition(
         .as_ref()
         .map(|tp| tp.first_hook_ms as f64 / 1000.0)
         .unwrap_or(0.0);
+    let in_trailing_silence_sec = incoming
+        .timing_profile
+        .as_ref()
+        .map(|t| (t.trailing_silence_ms.max(0) as f64) / 1000.0)
+        .unwrap_or(0.0)
+        .min((incoming.duration_sec * 0.40).max(0.0));
+    let effective_in_duration_sec = (incoming.duration_sec - in_trailing_silence_sec).max(12.0);
 
     let (mut in_mix_in_sec, mut in_section_type, in_vocal_act, in_energy) = if !incoming.sections.is_empty() {
         let mut best_in: Option<(&PhraseMarker, f64)> = None;
         for sec in &incoming.sections {
             let st_sec = (sec.start_ms as f64 / 1000.0).max(0.0);
-            if incoming.duration_sec - st_sec < 12.0 {
+            if effective_in_duration_sec - st_sec < 12.0 {
                 continue;
             }
             let stype = sec.section_type.as_str();
@@ -1118,8 +1170,29 @@ pub fn plan_dj_transition(
                 }
             }
 
-            // Penalize vocal-vs-vocal clashes heavily
-            if out_vocal_act >= 0.55 && sec.vocal_activity >= 0.55 {
+            // Penalize vocal-vs-vocal clashes heavily (Stage F Fix #3)
+            if out_vocal_act >= 0.45 && sec.vocal_activity >= 0.55 {
+                sc -= 7.0;
+            }
+            // Avoid cueing into the tail end (>72% of ACTIVE duration) or <36s before active end
+            if effective_in_duration_sec >= 60.0
+                && (st_sec > effective_in_duration_sec * 0.72
+                    || (effective_in_duration_sec - st_sec) < 36.0)
+            {
+                sc -= 9.5;
+            }
+            // Avoid cueing inside silent intro
+            if in_leading_silence_sec > 0.0 && st_sec < in_leading_silence_sec {
+                sc -= 10.0;
+            }
+            // Avoid cueing back into quiet ambient opening seconds on high-energy party incoming tracks
+            if (party.target_energy >= 0.65 || out_energy >= 0.70)
+                && !incoming.is_acoustic_ballad
+                && st_sec < 3.0
+                && sec.energy_level < 0.48
+                && (sec.section_type == "intro" || sec.sub_bass_energy < 0.28)
+                && incoming.overall_energy.unwrap_or(0.7) >= 0.65
+            {
                 sc -= 4.5;
             }
             // Penalize competing drops
@@ -1135,17 +1208,17 @@ pub fn plan_dj_transition(
         }
         if let Some((sec, _)) = best_in {
             (
-                (sec.start_ms as f64 / 1000.0).max(0.0),
+                (sec.start_ms as f64 / 1000.0).max(in_leading_silence_sec),
                 sec.section_type.clone(),
                 sec.vocal_activity,
                 sec.energy_level,
             )
         } else {
-            let fallback_in = in_main_drop_sec.max(in_dialogue_end_sec);
+            let fallback_in = in_main_drop_sec.max(in_dialogue_end_sec).max(in_leading_silence_sec);
             (fallback_in, "intro".to_string(), 0.25, incoming.overall_energy.unwrap_or(0.7))
         }
     } else {
-        let fallback_in = in_main_drop_sec.max(in_dialogue_end_sec);
+        let fallback_in = in_main_drop_sec.max(in_dialogue_end_sec).max(in_leading_silence_sec);
         (fallback_in, "intro".to_string(), 0.25, incoming.overall_energy.unwrap_or(0.7))
     };
 
@@ -1269,8 +1342,40 @@ pub fn plan_dj_transition(
 
     // 5. Deterministic Transition Strategy Selection across DJ Levels 1–4 with controlled anti-repetition
     let recent_used = |name: &str| party.recent_techniques.iter().take(2).any(|t| t == name);
+    let has_section_evidence = !outgoing.sections.is_empty() && !incoming.sections.is_empty();
+    let bpm_delta_ratio = match (outgoing.bpm, incoming.bpm) {
+        (Some(a), Some(b)) if a > 0.0 && b > 0.0 => (a - b).abs() / a.max(b),
+        _ => 1.0,
+    };
+    let is_disparate_tempo = bpm_delta_ratio > 0.08;
 
-    let selected_technique = if bpm_decision.relationship == BpmRelationship::NoBeatmatch {
+    let selected_technique = if !has_section_evidence {
+        rejected_alternatives.push(RejectedTechniqueAlternative {
+            technique: "phrase_long_blend".to_string(),
+            reason: "Rejected: missing structural section/phrase evidence — refusing sustained blend blind to track phrasing.".to_string(),
+        });
+        rejected_alternatives.push(RejectedTechniqueAlternative {
+            technique: "timed_bass_swap".to_string(),
+            reason: "Rejected: missing structural section/phrase evidence — refusing multi-bar bass-swap blend without phrase boundaries.".to_string(),
+        });
+        if party.dj_level >= DjLevel::Level4CreativeTools
+            && (genres_conflict || is_disparate_tempo || key_compat < 0.40)
+            && !recent_used("backspin_cut")
+        {
+            reasons.push("Missing section/phrase structure — Level 4 crisp vinyl backspin cut.".to_string());
+            "backspin_cut".to_string()
+        } else if party.dj_level >= DjLevel::Level3AdvancedPerformance
+            && !mood_rhythm.is_percussion_heavy_dhol
+            && outgoing.bpm.is_some()
+            && incoming.bpm.is_some()
+        {
+            reasons.push("Missing section/phrase structure — Level 3+ beat-free echo-out tail avoiding blind multi-bar blend.".to_string());
+            "echo_out_blend".to_string()
+        } else {
+            reasons.push("Missing section/phrase structure — enforcing safe quick cut instead of blind multi-bar blend.".to_string());
+            "safe_quick_cut".to_string()
+        }
+    } else if bpm_decision.relationship == BpmRelationship::NoBeatmatch {
         rejected_alternatives.push(RejectedTechniqueAlternative {
             technique: "phrase_long_blend".to_string(),
             reason: "Rejected: no reliable beatmatch/meter alignment for multi-bar blend.".to_string(),
@@ -1279,11 +1384,6 @@ pub fn plan_dj_transition(
             technique: "timed_bass_swap".to_string(),
             reason: "Rejected: requires beat-locked tempo match.".to_string(),
         });
-        let bpm_delta_ratio = match (outgoing.bpm, incoming.bpm) {
-            (Some(a), Some(b)) if a > 0.0 && b > 0.0 => (a - b).abs() / a.max(b),
-            _ => 1.0,
-        };
-        let is_disparate_tempo = bpm_delta_ratio > 0.08;
 
         if is_disparate_tempo {
             rejected_alternatives.push(RejectedTechniqueAlternative {
@@ -1295,15 +1395,20 @@ pub fn plan_dj_transition(
         if party.dj_level >= DjLevel::Level4CreativeTools && (genres_conflict || is_disparate_tempo) && !recent_used("backspin_cut") {
             reasons.push("Level 4 dramatic genre/tempo shift without forced pitch stretch: vinyl backspin cut.".to_string());
             "backspin_cut".to_string()
-        } else if party.dj_level >= DjLevel::Level3AdvancedPerformance && !mood_rhythm.is_percussion_heavy_dhol {
+        } else if party.dj_level >= DjLevel::Level3AdvancedPerformance
+            && !mood_rhythm.is_percussion_heavy_dhol
+            && outgoing.bpm.is_some()
+            && incoming.bpm.is_some()
+        {
             reasons.push("Beatmatch unavailable/unsuitable — Level 3+ beat-free echo-out tail into clean incoming drop.".to_string());
             "echo_out_blend".to_string()
         } else if party.dj_level == DjLevel::Level2SmartMixing
+            && !is_disparate_tempo
             && beatgrid_confidence >= 0.50
             && remaining_sec >= 5.0
             && !recent_used("filter_sweep_drop")
         {
-            reasons.push("Level 2 filter sweep drop resolves cleanly into incoming track without tempo clash.".to_string());
+            reasons.push("Level 2 filter sweep drop resolves cleanly into incoming track without disparate-tempo clash.".to_string());
             "filter_sweep_drop".to_string()
         } else if (party.dj_level == DjLevel::Level1TwoDeckMixer || party.dj_level == DjLevel::Level2SmartMixing)
             && !is_disparate_tempo
@@ -1360,7 +1465,16 @@ pub fn plan_dj_transition(
                     "filter_sweep_drop".to_string()
                 }
             }
-            DjLevel::Level3AdvancedPerformance => "echo_out_blend".to_string(),
+            DjLevel::Level3AdvancedPerformance => {
+                if (mood_rhythm.is_baraat_dhol_procession || mood_rhythm.is_festival_mainstage || mood_rhythm.is_desi_club)
+                    && !recent_used("filtered_buildup_drop")
+                    && (mood_rhythm.is_percussion_heavy_dhol || key_compat >= 0.55)
+                {
+                    "filtered_buildup_drop".to_string()
+                } else {
+                    "echo_out_blend".to_string()
+                }
+            }
             DjLevel::Level4CreativeTools => {
                 if out_section_type == "breakdown" || energy_delta >= 0.10 {
                     "echo_freeze_drop".to_string()
@@ -1397,12 +1511,18 @@ pub fn plan_dj_transition(
                 }
             }
             DjLevel::Level3AdvancedPerformance => {
+                let high_energy_party_mood = mood_rhythm.is_baraat_dhol_procession
+                    || mood_rhythm.is_festival_mainstage
+                    || mood_rhythm.is_punjabi_tashan
+                    || mood_rhythm.is_desi_club;
                 if (out_section_type == "breakdown" || energy_delta >= 0.08) && !recent_used("beat_roll_buildup") {
                     "beat_roll_buildup".to_string()
                 } else if mood_rhythm.is_electronic_club && key_compat >= 0.85 && !recent_used("four_deck_layer") {
                     "four_deck_layer".to_string()
-                } else if energy_delta <= -0.10 {
+                } else if energy_delta <= -0.10 && (!high_energy_party_mood || energy_delta <= -0.18) {
                     "echo_out_blend".to_string()
+                } else if high_energy_party_mood && !recent_used("beat_roll_buildup") {
+                    "beat_roll_buildup".to_string()
                 } else if !recent_used("filtered_buildup_drop") {
                     "filtered_buildup_drop".to_string()
                 } else {
@@ -1410,7 +1530,17 @@ pub fn plan_dj_transition(
                 }
             }
             DjLevel::Level4CreativeTools => {
-                if key_compat >= 0.88 && in_vocal_act <= 0.45 && !recent_used("creative_mashup_layer") {
+                if key_compat < 0.40 {
+                    rejected_alternatives.push(RejectedTechniqueAlternative {
+                        technique: "echo_freeze_drop".to_string(),
+                        reason: "Rejected: sustained echo wash across severe harmonic clash creates tonal dissonance.".to_string(),
+                    });
+                    if !recent_used("backspin_cut") {
+                        "backspin_cut".to_string()
+                    } else {
+                        "stutter_gate_drop".to_string()
+                    }
+                } else if key_compat >= 0.88 && in_vocal_act <= 0.45 && !recent_used("creative_mashup_layer") {
                     "creative_mashup_layer".to_string()
                 } else if (out_section_type == "breakdown" || energy_delta >= 0.08) && !recent_used("stutter_gate_drop") {
                     "stutter_gate_drop".to_string()
@@ -1427,19 +1557,67 @@ pub fn plan_dj_transition(
     // High-impact drops/cuts/backspins MUST hit the main drop or hook directly, never a beatless intro or dialogue!
     if matches!(selected_technique.as_str(), "safe_quick_cut" | "backspin_cut" | "filter_sweep_drop" | "stutter_gate_drop") {
         if in_main_drop_sec > 0.0 {
-            in_mix_in_sec = in_main_drop_sec;
+            in_mix_in_sec = in_main_drop_sec.max(in_leading_silence_sec);
             in_section_type = "drop".to_string();
         } else if in_dialogue_end_sec > 0.0 {
-            in_mix_in_sec = in_mix_in_sec.max(in_dialogue_end_sec);
+            in_mix_in_sec = in_mix_in_sec.max(in_dialogue_end_sec).max(in_leading_silence_sec);
         }
     } else if selected_technique == "echo_out_blend" {
         if in_has_theatrical_alaap {
             // Echo-out blend beautifully accommodates theatrical alaap openings!
-            in_mix_in_sec = in_dialogue_end_sec;
+            in_mix_in_sec = in_dialogue_end_sec.max(in_leading_silence_sec);
             in_section_type = "alaap".to_string();
         } else if in_dialogue_end_sec > 0.0 {
-            in_mix_in_sec = in_mix_in_sec.max(in_dialogue_end_sec);
+            in_mix_in_sec = in_mix_in_sec.max(in_dialogue_end_sec).max(in_leading_silence_sec);
         }
+    }
+    in_mix_in_sec = in_mix_in_sec.max(in_leading_silence_sec);
+
+    // Stage F Fix #5 + V3 Mood/Ballad Guard: Avoid brutal <0.5s hard cuts across extreme energy drops
+    // OR peak-party -> romantic/chill ballad switches (even when legacy ballad energy is saturated!).
+    let incoming_is_romantic_or_chill = incoming.is_acoustic_ballad
+        || incoming.genre_tags.iter().any(|g| {
+            matches!(
+                g.to_ascii_lowercase().as_str(),
+                "romantic" | "ballad" | "acoustic" | "sufi" | "chill" | "ghazal" | "lofi"
+            )
+        });
+    let outgoing_is_party_or_peak = !outgoing.is_acoustic_ballad
+        && (outgoing.is_electronic_dance
+            || outgoing.is_percussion_heavy
+            || out_energy >= 0.65
+            || matches!(out_section_type.as_str(), "chorus" | "peak" | "drop"));
+    let ballad_transition_needed =
+        incoming_is_romantic_or_chill && outgoing_is_party_or_peak && remaining_sec >= 4.0;
+    let selected_technique = if (selected_technique == "safe_quick_cut"
+        && out_energy >= 0.75
+        && energy_delta <= -0.22
+        && remaining_sec >= 4.0)
+        || (selected_technique == "safe_quick_cut" && ballad_transition_needed)
+    {
+        // Strictly respect DJ Level capability boundaries even on ballad/energy-drop soft upgrades!
+        if party.dj_level >= DjLevel::Level3AdvancedPerformance {
+            reasons.push(
+                "Extreme energy/mood drop (party anthem → romantic/low-energy track) — upgrading hard cut to echo-out wash into incoming intro.".to_string(),
+            );
+            "echo_out_blend".to_string()
+        } else if party.dj_level == DjLevel::Level2SmartMixing {
+            reasons.push(
+                "Energy/mood drop into romantic/low-energy track at Level 2 — using controlled warm filter handover into incoming intro.".to_string(),
+            );
+            "filter_sweep_drop".to_string()
+        } else {
+            reasons.push(
+                "Energy/mood drop into romantic/low-energy track at Level 1 — using classic 2-deck EQ handover without FX.".to_string(),
+            );
+            "eq3_handover".to_string()
+        }
+    } else {
+        selected_technique
+    };
+    if ballad_transition_needed && in_mix_in_sec > 8.0 {
+        in_mix_in_sec = in_leading_silence_sec;
+        in_section_type = "intro".to_string();
     }
 
     // 6. Adaptive Transition Length in Beats, Bars & Seconds (Section 5)
@@ -1486,8 +1664,52 @@ pub fn plan_dj_transition(
         _ => 16,
     };
 
-    // Respect remaining outgoing runway & incoming duration — dynamically shorten cleanly to musical beat multiples!
-    let max_fit_sec = (outgoing.duration_sec - out_mix_out_sec)
+    // Enforce declared MoodDefinition min_transition_beats & max_transition_beats for overlapping blends
+    // while allowing cuts and safety guards (key clash / NoBeatmatch / vocal clash / no-sections) to stay short.
+    let mood_def = crate::dj::moods::get_mood_by_id(&party.mood_id);
+    let is_cut_technique = matches!(
+        selected_technique.as_str(),
+        "safe_quick_cut" | "backspin_cut" | "filter_sweep_drop"
+    );
+    let raw_beats = if let Some(ref mood) = mood_def {
+        if !is_cut_technique {
+            let allow_mood_floor = has_section_evidence
+                && bpm_decision.relationship != BpmRelationship::NoBeatmatch
+                && !vocal_clash
+                && key_compat >= 0.40;
+            let floored = if allow_mood_floor {
+                raw_beats.max(mood.min_transition_beats)
+            } else {
+                raw_beats
+            };
+            let clamped = floored.min(mood.max_transition_beats);
+            if clamped != raw_beats {
+                reasons.push(format!(
+                    "Aligned transition overlap to '{}' mood range ({}–{} beats: {} → {} beats).",
+                    mood.id, mood.min_transition_beats, mood.max_transition_beats, raw_beats, clamped
+                ));
+            }
+            clamped
+        } else {
+            raw_beats
+        }
+    } else {
+        raw_beats
+    };
+
+    // Guard against sustained harmonic dissonance: cap overlapping blends on severe key clashes (e.g. tritone)
+    let raw_beats = if key_compat < 0.40 && raw_beats > 8 {
+        reasons.push(format!(
+            "Severe harmonic clash (key compatibility {:.2}) — capping transition overlap to 8 beats.",
+            key_compat
+        ));
+        8
+    } else {
+        raw_beats
+    };
+
+    // Respect remaining ACTIVE outgoing runway & incoming duration
+    let max_fit_sec = (effective_out_duration_sec - out_mix_out_sec)
         .max(remaining_sec * 0.5)
         .min(remaining_sec - 0.3)
         .min((incoming.duration_sec - in_mix_in_sec) * 0.45)
@@ -1503,18 +1725,45 @@ pub fn plan_dj_transition(
     let duration_bars = (duration_beats / (beats_per_bar as u32).max(3)).max(1);
     let musical_duration_sec = (((duration_beats as f64) * beat_sec) * 100.0).round() / 100.0;
 
-    let audio_crossfade_sec = if selected_technique == "safe_quick_cut" {
-        (beat_sec * 0.70).clamp(0.25, 0.50)
+    let raw_crossfade_sec = if selected_technique == "safe_quick_cut" {
+        (beat_sec * 0.48).clamp(0.20, 0.28)
     } else if selected_technique == "backspin_cut" {
         (beat_sec * 2.0).clamp(0.65, 1.35)
     } else {
         musical_duration_sec.min(max_fit_sec).max(0.5)
     };
+
+    // Stage F Fix #4: Wall-clock cap on un-beatmatched blends & vocal clashes so false
+    // half-time BPMs (e.g. 68.2 BPM) can NEVER inflate an echo blend into a 14s vocal trainwreck.
+    let audio_crossfade_sec = if bpm_decision.relationship == BpmRelationship::NoBeatmatch {
+        let cap_sec = if vocal_clash || (out_has_vocal && in_has_vocal) {
+            2.2
+        } else {
+            4.0
+        };
+        if raw_crossfade_sec > cap_sec {
+            reasons.push(format!(
+                "NoBeatmatch wall-clock cap applied ({:.2}s → {:.2}s) to prevent tempo/vocal clash.",
+                raw_crossfade_sec, cap_sec
+            ));
+            cap_sec
+        } else {
+            raw_crossfade_sec
+        }
+    } else if vocal_clash && selected_technique == "echo_out_blend" && raw_crossfade_sec > 2.5 {
+        reasons.push(format!(
+            "Vocal clash cap applied on echo_out_blend ({:.2}s → 2.50s).",
+            raw_crossfade_sec
+        ));
+        2.5
+    } else {
+        raw_crossfade_sec
+    };
     let duration_sec = audio_crossfade_sec; // For backwards-compatible audio execution
 
     // Snap scheduled execution time to nearest outgoing beatgrid downbeat strictly <= hard_max_exit
     let max_allowed_exec = hard_max_exit
-        .min((outgoing.duration_sec - duration_sec).max(outgoing.current_pos_sec))
+        .min((effective_out_duration_sec - duration_sec).max(outgoing.current_pos_sec))
         .max(min_earliest_exit);
     let mut scheduled_execution_sec = out_mix_out_sec
         .max(min_earliest_exit)
@@ -1522,7 +1771,7 @@ pub fn plan_dj_transition(
     let mut beat_alignment_offset_sec = 0.0;
     let mut snapped_downbeat_before_cap = false;
 
-    if downbeat_confidence >= 0.50 || beatgrid_confidence >= 0.50 {
+    if downbeat_confidence >= 0.50 && beatgrid_confidence >= 0.50 {
         if let Some(ref tp) = outgoing.timing_profile {
             if !tp.downbeat_timestamps_ms.is_empty() {
                 let target_ms = (scheduled_execution_sec * 1000.0).round() as i64;
@@ -1537,7 +1786,7 @@ pub fn plan_dj_transition(
                 {
                     let snapped = nearest_ms as f64 / 1000.0;
                     if (snapped - scheduled_execution_sec).abs() <= beat_sec * 4.0
-                        && snapped + duration_sec <= outgoing.duration_sec
+                        && snapped + duration_sec <= effective_out_duration_sec
                     {
                         beat_alignment_offset_sec = ((snapped - scheduled_execution_sec) * 1000.0).round() / 1000.0;
                         scheduled_execution_sec = snapped;
@@ -1565,21 +1814,54 @@ pub fn plan_dj_transition(
         && (snapped_downbeat_before_cap || found_phrase_exit);
 
     let max_exposure_enforced = cap_truncated || scheduled_execution_sec >= hard_max_exit - 1.5;
+    let bpm_close_for_soft_exit = match (out_local_bpm, in_local_bpm) {
+        (Some(a), Some(b)) if a > 0.0 && b > 0.0 => ((a - b).abs() / a.min(b)) <= 0.08,
+        _ => false,
+    };
     let selected_exit_reason = if max_exposure_enforced && !has_safe_beatmix_at_exit {
-        selected_technique = "safe_quick_cut".to_string();
-        beat_alignment_offset_sec = 0.0;
-        audio_crossfade_sec = (beat_sec * 0.70).clamp(0.25, 0.50);
-        duration_sec = audio_crossfade_sec;
-        duration_beats = 4;
-        duration_bars = 1;
-        bpm_relationship = BpmRelationship::NoBeatmatch;
-        incoming_playback_rate = 1.0;
-        outgoing_target_rate = 1.0;
-        reasons.push(format!(
-            "Hard maximum exposure ({:.0}s) reached without safe beatmix boundary before cap — enforcing safe fallback cut.",
-            policy.hard_max_exposure_sec
-        ));
-        "hard_max_exposure_fallback".to_string()
+        // V3: When tempos are close and >=3.5s active runway remains, prefer a musical 2.5s
+        // wash/handover over a harsh 0.25s mid-word cut!
+        if (bpm_close_for_soft_exit || ballad_transition_needed)
+            && beatgrid_confidence >= 0.45
+            && outgoing.current_pos_sec + 4.0 < out_cue_in_sec + policy.hard_max_exposure_sec
+            && remaining_sec >= 3.5
+            && scheduled_execution_sec + 2.5 <= effective_out_duration_sec
+        {
+            selected_technique = if ballad_transition_needed || party.dj_level >= DjLevel::Level3AdvancedPerformance {
+                "echo_out_blend".to_string()
+            } else if party.dj_level == DjLevel::Level2SmartMixing {
+                "filter_sweep_drop".to_string()
+            } else {
+                "eq3_handover".to_string()
+            };
+            audio_crossfade_sec = 2.5;
+            duration_sec = 2.5;
+            duration_beats = 4;
+            duration_bars = 1;
+            bpm_relationship = BpmRelationship::NoBeatmatch;
+            incoming_playback_rate = 1.0;
+            outgoing_target_rate = 1.0;
+            reasons.push(format!(
+                "Hard maximum exposure ({:.0}s) reached on close-BPM pair — executing controlled 2.5s {} instead of abrupt 0.25s cut.",
+                policy.hard_max_exposure_sec, selected_technique
+            ));
+            "hard_max_exposure_soft_exit".to_string()
+        } else {
+            selected_technique = "safe_quick_cut".to_string();
+            beat_alignment_offset_sec = 0.0;
+            audio_crossfade_sec = (beat_sec * 0.48).clamp(0.20, 0.28);
+            duration_sec = audio_crossfade_sec;
+            duration_beats = 4;
+            duration_bars = 1;
+            bpm_relationship = BpmRelationship::NoBeatmatch;
+            incoming_playback_rate = 1.0;
+            outgoing_target_rate = 1.0;
+            reasons.push(format!(
+                "Hard maximum exposure ({:.0}s) reached without safe beatmix boundary before cap — enforcing safe fallback cut.",
+                policy.hard_max_exposure_sec
+            ));
+            "hard_max_exposure_fallback".to_string()
+        }
     } else if max_exposure_enforced {
         reasons.push(format!(
             "Enforced {:.0}s hard maximum exposure at aligned musical boundary ({:.2}s).",
@@ -1617,7 +1899,7 @@ pub fn plan_dj_transition(
         mid_carve = mid_carve.min(-12.0);
     }
 
-    let bass_swap_frac = match selected_technique.as_str() {
+    let bass_swap_frac: f64 = match selected_technique.as_str() {
         "filter_sweep_drop" | "filtered_buildup_drop" | "beat_roll_buildup" | "stutter_gate_drop" => 0.86,
         "echo_freeze_drop" => 0.56,
         _ => if incoming.is_percussion_heavy { 0.48 } else { 0.50 },
@@ -1625,15 +1907,21 @@ pub fn plan_dj_transition(
 
     // Phase-Cancellation & Bass Mud Guardrail for Extended Blends (>= 32 beats) and Dissonant Keys
     let (inc_low_cut_frac, out_low_cut_frac, final_mid_carve) = if duration_beats >= 32 {
-        // Enforce strict non-overlapping sub-bass: incoming bass stays filtered until swap,
-        // and outgoing cuts at or slightly before swap, with minimum -6 dB mid carve
-        (0.50, if key_compat < 0.50 { 0.38 } else { 0.48 }, mid_carve.min(-6.0))
-    } else if selected_technique == "safe_quick_cut" {
-        (0.0, 0.50, mid_carve)
-    } else {
+        // Enforce strict non-overlapping sub-bass: outgoing cuts strictly BEFORE incoming enters
         (
-            if incoming.is_percussion_heavy { 0.44 } else { 0.48 },
-            if key_compat < 0.50 { 0.35 } else if vocal_clash { 0.40 } else if incoming.is_electronic_dance { 0.46 } else { 0.50 },
+            bass_swap_frac.max(0.48),
+            (bass_swap_frac - 0.06).min(if key_compat < 0.50 { 0.36 } else { 0.44 }),
+            mid_carve.min(-6.0),
+        )
+    } else if selected_technique == "safe_quick_cut" {
+        (0.45, 0.45, mid_carve)
+    } else {
+        // Stage F Fix #5: Tight non-overlapping bass handover prevents +4.9 dB dual-kick buildup
+        let strict_out_cut = (bass_swap_frac - 0.06).max(0.30);
+        let strict_inc_cut = (bass_swap_frac - 0.02).max(strict_out_cut + 0.02).min(0.92);
+        (
+            strict_inc_cut,
+            if key_compat < 0.50 { strict_out_cut.min(0.35) } else if vocal_clash { strict_out_cut.min(0.40) } else { strict_out_cut },
             mid_carve,
         )
     };
@@ -1706,11 +1994,17 @@ pub fn plan_dj_transition(
         selected_technique
     ));
 
-    let plan_confidence = (beatgrid_confidence * 0.45
+    let raw_plan_confidence = (beatgrid_confidence * 0.45
         + (if meter_compatible { 0.25 } else { 0.05 })
         + (if !vocal_clash { 0.15 } else { 0.05 })
         + (key_compat * 0.15))
         .clamp(0.20, 0.98);
+    // Do not report inflated plan confidence when beatgrid evidence is missing/unverified
+    let plan_confidence = if bpm_relationship == BpmRelationship::NoBeatmatch && beatgrid_confidence < 0.45 {
+        raw_plan_confidence.min(0.48)
+    } else {
+        raw_plan_confidence
+    };
 
     let (layered_deck_id, layered_role) = if party.dj_level >= DjLevel::Level3AdvancedPerformance && selected_technique == "four_deck_layer" {
         (Some(2), Some("percussion_groove_layer".to_string()))
@@ -1910,5 +2204,423 @@ mod stage5_exposure_enforcement_tests {
         assert!(p_hook.hook_verified);
         assert!(p_hook.scheduled_execution_sec >= 65.0);
         assert!(p_hook.scheduled_execution_sec <= 190.0);
+    }
+
+    #[test]
+    fn missing_and_empty_timing_profiles_never_fabricate_beatmatch_confidence() {
+        let inc_verified = TrackTransitionInput {
+            track_id: "inc_ok".to_string(),
+            deck_id: 1,
+            title: "Verified Incoming".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(124.0),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![marker("groove", 0.0, 90.0, 0.88)],
+            timing_profile: Some(make_timing(124.0, 200.0, 0.90, 0.88)),
+            ..Default::default()
+        };
+
+        let out_missing_tp = TrackTransitionInput {
+            track_id: "no_tp".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(124.0),
+            camelot_key: Some("8A".to_string()),
+            timing_profile: None,
+            ..Default::default()
+        };
+
+        // Even at Level 2 with matching scalar BPM, missing timing_profile must NOT beatmatch
+        let ctx_l2 = PartyDecisionContext {
+            dj_level: DjLevel::Level2SmartMixing,
+            mood_id: "house_party".to_string(),
+            target_energy: 0.78,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level2SmartMixing),
+        };
+        let p_missing = plan_dj_transition(&out_missing_tp, &inc_verified, &ctx_l2);
+        assert!(p_missing.beatgrid_confidence <= 0.35);
+        assert!(p_missing.bpm_confidence <= 0.40);
+        assert!(p_missing.downbeat_confidence <= 0.25);
+        assert!(p_missing.confidence <= 0.48);
+        assert_eq!(p_missing.bpm_relationship, BpmRelationship::NoBeatmatch);
+        assert_eq!(p_missing.selected_technique, "safe_quick_cut");
+
+        // Missing BPM on Level 3 must fall back to safe_quick_cut (not tempo-synced echo_out_blend)
+        let ctx_l3 = PartyDecisionContext {
+            dj_level: DjLevel::Level3AdvancedPerformance,
+            mood_id: "house_party".to_string(),
+            target_energy: 0.78,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level3AdvancedPerformance),
+        };
+        let out_no_bpm = TrackTransitionInput {
+            bpm: None,
+            timing_profile: None,
+            ..out_missing_tp.clone()
+        };
+        let p_no_bpm = plan_dj_transition(&out_no_bpm, &inc_verified, &ctx_l3);
+        assert!(p_no_bpm.beatgrid_confidence <= 0.15);
+        assert_eq!(p_no_bpm.bpm_relationship, BpmRelationship::NoBeatmatch);
+        assert_eq!(p_no_bpm.selected_technique, "safe_quick_cut");
+
+        // Empty beat_timestamps_ms with default "predicted" tier caps confidence to <= 0.35
+        let out_empty_pred = TrackTransitionInput {
+            timing_profile: Some(TrackTimingProfile {
+                average_bpm: 124.0,
+                beatgrid_confidence: 0.92,
+                bpm_confidence: 0.90,
+                downbeat_confidence: 0.85,
+                beatgrid_validation_tier: "predicted".to_string(),
+                beat_timestamps_ms: Vec::new(),
+                ..Default::default()
+            }),
+            ..out_missing_tp
+        };
+        let p_empty = plan_dj_transition(&out_empty_pred, &inc_verified, &ctx_l2);
+        assert!(p_empty.beatgrid_confidence <= 0.35);
+        assert_eq!(p_empty.bpm_relationship, BpmRelationship::NoBeatmatch);
+    }
+
+    #[test]
+    fn severe_harmonic_clash_caps_overlap_and_avoids_dissonant_echo_freeze() {
+        let out = TrackTransitionInput {
+            track_id: "out_8a".to_string(),
+            deck_id: 0,
+            title: "Out 8A".to_string(),
+            duration_sec: 220.0,
+            bpm: Some(124.0),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![marker("groove", 0.0, 220.0, 0.90)],
+            timing_profile: Some(make_timing(124.0, 220.0, 0.92, 0.90)),
+            ..Default::default()
+        };
+        let inc_clash = TrackTransitionInput {
+            track_id: "in_2a".to_string(),
+            deck_id: 1,
+            title: "In 2A".to_string(),
+            duration_sec: 220.0,
+            bpm: Some(124.0),
+            camelot_key: Some("2A".to_string()), // tritone clash: compat = 0.35
+            sections: vec![marker("groove", 0.0, 220.0, 0.90)],
+            timing_profile: Some(make_timing(124.0, 220.0, 0.92, 0.90)),
+            ..Default::default()
+        };
+        let ctx_l4 = PartyDecisionContext {
+            dj_level: DjLevel::Level4CreativeTools,
+            mood_id: "cocktail_night".to_string(),
+            target_energy: 0.65,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level4CreativeTools),
+        };
+        let plan = plan_dj_transition(&out, &inc_clash, &ctx_l4);
+        assert_ne!(plan.selected_technique, "echo_freeze_drop");
+        assert!(plan.duration_beats <= 8);
+        assert!(plan.eq_bass_handover_schedule.mid_carve_db <= -16.0);
+    }
+
+    #[test]
+    fn downbeat_snap_requires_both_downbeat_and_beatgrid_confidence() {
+        let inc = TrackTransitionInput {
+            track_id: "inc".to_string(),
+            deck_id: 1,
+            title: "Incoming".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(120.0),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![marker("groove", 0.0, 200.0, 0.90)],
+            timing_profile: Some(make_timing(120.0, 200.0, 0.90, 0.90)),
+            ..Default::default()
+        };
+        let ctx = PartyDecisionContext {
+            dj_level: DjLevel::Level2SmartMixing,
+            mood_id: "house_party".to_string(),
+            target_energy: 0.78,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level2SmartMixing),
+        };
+
+        // Case 1: Saturated downbeat_confidence (0.96) paired with unreliable beatgrid (0.25)
+        let mut tp_low_bg = make_timing(120.0, 200.0, 0.25, 0.90);
+        tp_low_bg.downbeat_confidence = 0.96;
+        // Shift downbeats off the phrase boundary by +0.6s so a snap would produce a non-zero offset
+        tp_low_bg.downbeat_timestamps_ms = (0..100).map(|i| i * 2000 + 600).collect();
+        let out_low_bg = TrackTransitionInput {
+            track_id: "out_low_bg".to_string(),
+            deck_id: 0,
+            title: "Low BG Sat DB".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(120.0),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![marker("groove", 0.0, 200.0, 0.90)],
+            timing_profile: Some(tp_low_bg),
+            ..Default::default()
+        };
+        let p_low_bg = plan_dj_transition(&out_low_bg, &inc, &ctx);
+        assert_eq!(p_low_bg.beat_alignment_offset_sec, 0.0, "must not snap when beatgrid_confidence < 0.50");
+
+        // Case 2: Strong beatgrid (0.83) paired with weak downbeat_confidence (0.45)
+        let mut tp_low_db = make_timing(120.0, 200.0, 0.83, 0.90);
+        tp_low_db.downbeat_confidence = 0.45;
+        tp_low_db.downbeat_timestamps_ms = (0..100).map(|i| i * 2000 + 600).collect();
+        let out_low_db = TrackTransitionInput {
+            track_id: "out_low_db".to_string(),
+            deck_id: 0,
+            title: "High BG Low DB".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(120.0),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![marker("groove", 0.0, 200.0, 0.90)],
+            timing_profile: Some(tp_low_db),
+            ..Default::default()
+        };
+        let p_low_db = plan_dj_transition(&out_low_db, &inc, &ctx);
+        assert_eq!(p_low_db.beat_alignment_offset_sec, 0.0, "must not snap when downbeat_confidence < 0.50");
+    }
+
+    #[test]
+    fn stage_f_silence_trimming_nobeatmatch_cap_energy_drop_and_bass_swap() {
+        // 1. Trailing silence clamps mix-out strictly inside active audio bounds
+        let mut tp_tail = make_timing(134.8, 176.0, 0.70, 0.80);
+        tp_tail.trailing_silence_ms = 8_000;
+        let out_tail = TrackTransitionInput {
+            track_id: "mercy".to_string(),
+            deck_id: 0,
+            title: "Mercy".to_string(),
+            duration_sec: 176.0,
+            current_pos_sec: 0.0,
+            bpm: Some(134.8),
+            camelot_key: Some("10A".to_string()),
+            sections: vec![marker("outro", 150.0, 176.0, 0.80)],
+            timing_profile: Some(tp_tail),
+            ..Default::default()
+        };
+        let mut tp_lead = make_timing(138.0, 200.0, 0.70, 0.80);
+        tp_lead.leading_silence_ms = 3_000;
+        let inc_lead = TrackTransitionInput {
+            track_id: "koh".to_string(),
+            deck_id: 1,
+            title: "Kohinoor".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(138.0),
+            camelot_key: Some("8B".to_string()),
+            sections: vec![marker("intro", 0.0, 20.0, 0.80)],
+            timing_profile: Some(tp_lead),
+            ..Default::default()
+        };
+        let ctx_l1 = PartyDecisionContext {
+            dj_level: DjLevel::Level1TwoDeckMixer,
+            mood_id: "desi_club".to_string(),
+            target_energy: 0.85,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level1TwoDeckMixer),
+        };
+        let p_sil = plan_dj_transition(&out_tail, &inc_lead, &ctx_l1);
+        assert!(p_sil.outgoing_mix_out_sec <= 168.0 - p_sil.duration_sec + 0.05, "must exit before 8s trailing silence, got {}", p_sil.outgoing_mix_out_sec);
+        assert!(p_sil.incoming_mix_in_sec >= 3.0, "must skip 3s leading silence, got {}", p_sil.incoming_mix_in_sec);
+
+        // 2. False half-time BPM (68.2) on NoBeatmatch must NEVER stretch echo_out_blend to 14s
+        let mut tp_ht = make_timing(68.2, 300.0, 0.75, 0.80);
+        tp_ht.is_variable_tempo = false;
+        let out_ht = TrackTransitionInput {
+            track_id: "desi".to_string(),
+            deck_id: 0,
+            title: "Desi Girl".to_string(),
+            duration_sec: 300.0,
+            bpm: Some(68.2),
+            camelot_key: Some("5A".to_string()),
+            sections: vec![marker("chorus", 90.0, 140.0, 0.90)],
+            timing_profile: Some(tp_ht),
+            ..Default::default()
+        };
+        let inc_pop = TrackTransitionInput {
+            track_id: "rick".to_string(),
+            deck_id: 1,
+            title: "Rick".to_string(),
+            duration_sec: 213.0,
+            bpm: Some(113.4),
+            camelot_key: Some("4B".to_string()),
+            sections: vec![marker("groove", 15.0, 60.0, 0.90)],
+            timing_profile: Some(make_timing(113.4, 213.0, 0.75, 0.80)),
+            ..Default::default()
+        };
+        let ctx_l3 = PartyDecisionContext {
+            dj_level: DjLevel::Level3AdvancedPerformance,
+            mood_id: "cocktail_night".to_string(),
+            target_energy: 0.60,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level3AdvancedPerformance),
+        };
+        let p_ht = plan_dj_transition(&out_ht, &inc_pop, &ctx_l3);
+        assert_eq!(p_ht.bpm_relationship, BpmRelationship::NoBeatmatch);
+        assert!(p_ht.duration_sec <= 4.0, "NoBeatmatch blend must be capped <= 4.0s, got {}", p_ht.duration_sec);
+
+        // 3. Strict non-overlapping bass swap schedule
+        assert!(
+            p_sil.eq_bass_handover_schedule.outgoing_low_cut_at_frac
+                <= p_sil.eq_bass_handover_schedule.incoming_low_cut_until_frac,
+            "outgoing bass must cut at or before incoming bass opens"
+        );
+
+        // 4. Party anthem -> romantic ballad upgrades hard cut to echo_out_blend into intro (0.0)
+        let out_party = TrackTransitionInput {
+            track_id: "party".to_string(),
+            deck_id: 0,
+            title: "Badtameez".to_string(),
+            duration_sec: 270.0,
+            bpm: Some(109.8),
+            camelot_key: Some("2A".to_string()),
+            overall_energy: Some(0.67),
+            genre_tags: vec!["bollywood".to_string(), "pop".to_string()],
+            sections: vec![marker("chorus", 110.0, 140.0, 0.85)],
+            timing_profile: Some(make_timing(109.8, 270.0, 0.25, 0.80)),
+            ..Default::default()
+        };
+        let inc_ballad = TrackTransitionInput {
+            track_id: "ballad".to_string(),
+            deck_id: 1,
+            title: "Channa".to_string(),
+            duration_sec: 345.0,
+            bpm: Some(175.6),
+            camelot_key: Some("8B".to_string()),
+            overall_energy: Some(0.98), // falsely saturated legacy DB energy
+            genre_tags: vec!["bollywood".to_string(), "romantic".to_string()],
+            sections: vec![marker("groove", 32.8, 80.0, 0.90)],
+            timing_profile: Some(make_timing(175.6, 345.0, 0.25, 0.80)),
+            ..Default::default()
+        };
+        let ctx_l2 = PartyDecisionContext {
+            dj_level: DjLevel::Level2SmartMixing,
+            mood_id: "shaadi".to_string(),
+            target_energy: 0.76,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level2SmartMixing),
+        };
+        let p_bal_l2 = plan_dj_transition(&out_party, &inc_ballad, &ctx_l2);
+        assert_eq!(p_bal_l2.selected_technique, "filter_sweep_drop");
+        assert!(p_bal_l2.incoming_mix_in_sec <= 1.0, "must route ballad transition to opening intro, got {}", p_bal_l2.incoming_mix_in_sec);
+        let p_bal_l3 = plan_dj_transition(&out_party, &inc_ballad, &ctx_l3);
+        assert_eq!(p_bal_l3.selected_technique, "echo_out_blend");
+        assert!(p_bal_l3.incoming_mix_in_sec <= 1.0, "must route ballad transition to opening intro, got {}", p_bal_l3.incoming_mix_in_sec);
+    }
+
+    #[test]
+    fn stage_f_predicted_tier_cap_l1_boundary_disparate_filter_and_tail_guard() {
+        // 1. Stage 2+ predicted tier with populated predicted_beatgrid_ms caps confidence <= 0.44
+        let mut tp_pred = make_timing(124.0, 200.0, 0.72, 0.80);
+        tp_pred.beatgrid_validation_tier = "predicted".to_string();
+        tp_pred.predicted_beatgrid_ms = vec![0, 484, 968, 1452];
+        tp_pred.onset_agreement_score = 0.30;
+        let out_pred = TrackTransitionInput {
+            track_id: "pred_a".to_string(),
+            deck_id: 0,
+            title: "Pred A".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(124.0),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![marker("chorus", 80.0, 130.0, 0.88)],
+            timing_profile: Some(tp_pred),
+            ..Default::default()
+        };
+        let inc_val = TrackTransitionInput {
+            track_id: "val_b".to_string(),
+            deck_id: 1,
+            title: "Val B".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(124.0),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![marker("groove", 16.0, 60.0, 0.88)],
+            timing_profile: Some(make_timing(124.0, 200.0, 0.80, 0.80)),
+            ..Default::default()
+        };
+        let ctx_l3 = PartyDecisionContext {
+            dj_level: DjLevel::Level3AdvancedPerformance,
+            mood_id: "desi_club".to_string(),
+            target_energy: 0.85,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level3AdvancedPerformance),
+        };
+        let p_pred = plan_dj_transition(&out_pred, &inc_val, &ctx_l3);
+        assert!(p_pred.beatgrid_confidence <= 0.44, "predicted tier must cap <= 0.44, got {}", p_pred.beatgrid_confidence);
+        assert_eq!(p_pred.bpm_relationship, BpmRelationship::NoBeatmatch);
+
+        // 2. Level 1 must NEVER leak echo_out_blend even on extreme party -> romantic drop
+        let mut inc_bal = TrackTransitionInput {
+            track_id: "bal_c".to_string(),
+            deck_id: 1,
+            title: "Romantic Ballad".to_string(),
+            duration_sec: 240.0,
+            bpm: Some(88.0),
+            camelot_key: Some("4A".to_string()),
+            overall_energy: Some(0.38),
+            is_acoustic_ballad: true,
+            genre_tags: vec!["romantic".to_string()],
+            sections: vec![marker("intro", 0.0, 30.0, 0.80)],
+            timing_profile: Some(make_timing(88.0, 240.0, 0.75, 0.80)),
+            ..Default::default()
+        };
+        inc_bal.sections.push(marker("chorus", 70.0, 120.0, 0.85));
+        let ctx_l1 = PartyDecisionContext {
+            dj_level: DjLevel::Level1TwoDeckMixer,
+            mood_id: "shaadi".to_string(),
+            target_energy: 0.75,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level1TwoDeckMixer),
+        };
+        let p_l1 = plan_dj_transition(&inc_val, &inc_bal, &ctx_l1);
+        assert_ne!(p_l1.selected_technique, "echo_out_blend", "Level 1 must not leak echo FX");
+        assert_eq!(p_l1.selected_technique, "eq3_handover");
+
+        // 3. Disparate tempo (>8%) at Level 2 rejects filter_sweep_drop
+        let inc_fast = TrackTransitionInput {
+            track_id: "fast_d".to_string(),
+            deck_id: 1,
+            title: "Fast 166".to_string(),
+            duration_sec: 220.0,
+            bpm: Some(166.7),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![marker("drop", 15.0, 60.0, 0.88)],
+            timing_profile: Some(make_timing(166.7, 220.0, 0.82, 0.80)),
+            ..Default::default()
+        };
+        let out_mid = TrackTransitionInput {
+            track_id: "mid_e".to_string(),
+            deck_id: 0,
+            title: "Mid 107".to_string(),
+            duration_sec: 200.0,
+            bpm: Some(107.1),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![marker("chorus", 80.0, 130.0, 0.88)],
+            timing_profile: Some(make_timing(107.1, 200.0, 0.82, 0.80)),
+            ..Default::default()
+        };
+        let ctx_l2 = PartyDecisionContext {
+            dj_level: DjLevel::Level2SmartMixing,
+            mood_id: "shaadi".to_string(),
+            target_energy: 0.85,
+            recent_techniques: Vec::new(),
+            tempo_policy: TempoQualityPolicy::for_dj_level(DjLevel::Level2SmartMixing),
+        };
+        let p_disp = plan_dj_transition(&out_mid, &inc_fast, &ctx_l2);
+        assert_eq!(p_disp.selected_technique, "safe_quick_cut");
+
+        // 4. Incoming trailing_silence_ms guards against late tail cue-in
+        let mut tp_tail = make_timing(124.0, 180.0, 0.80, 0.80);
+        tp_tail.trailing_silence_ms = 10_000;
+        let inc_tail = TrackTransitionInput {
+            track_id: "tail_f".to_string(),
+            deck_id: 1,
+            title: "Tail Guard".to_string(),
+            duration_sec: 180.0,
+            bpm: Some(124.0),
+            camelot_key: Some("8A".to_string()),
+            sections: vec![
+                marker("groove", 20.0, 60.0, 0.88),
+                marker("chorus", 150.0, 172.0, 0.92),
+            ],
+            timing_profile: Some(tp_tail),
+            ..Default::default()
+        };
+        let p_tail = plan_dj_transition(&inc_val, &inc_tail, &ctx_l2);
+        assert!(p_tail.incoming_mix_in_sec < 100.0, "must not cue in tail near 150s when active end is 170s, got {}", p_tail.incoming_mix_in_sec);
     }
 }

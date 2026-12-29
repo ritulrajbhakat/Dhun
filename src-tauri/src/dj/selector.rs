@@ -390,9 +390,11 @@ pub fn calculate_bpm_compatibility(bpm_a: f64, bpm_b: f64) -> f64 {
         return 0.5;
     }
 
-    // Direct comparison
-    let diff = (bpm_a - bpm_b).abs();
-    let pct_diff = diff / bpm_a;
+    // Symmetric direct comparison using min(bpm_a, bpm_b) so score(a, b) == score(b, a)
+    // and ratio matches tempo-shift distance relative to the slower track (e.g. 90 <-> 135 => 0.50).
+    let high = bpm_a.max(bpm_b);
+    let low = bpm_a.min(bpm_b);
+    let pct_diff = (high - low) / low;
 
     if pct_diff <= 0.03 {
         return 1.0; // Within 3%
@@ -400,14 +402,11 @@ pub fn calculate_bpm_compatibility(bpm_a: f64, bpm_b: f64) -> f64 {
         return 0.85; // Within 8% (can be tempo-synced easily)
     }
 
-    // Half-time / Double-time check (e.g. 70 bpm with 140 bpm)
-    let double_a = bpm_a * 2.0;
-    let half_a = bpm_a * 0.5;
+    // Symmetric half-time / double-time check (e.g. 70 bpm with 140 bpm)
+    let double_low = low * 2.0;
+    let ht_diff = (double_low - high).abs() / double_low.max(high);
 
-    let double_diff = (double_a - bpm_b).abs() / double_a;
-    let half_diff = (half_a - bpm_b).abs() / half_a;
-
-    if double_diff <= 0.04 || half_diff <= 0.04 {
+    if ht_diff <= 0.04 {
         return 0.90; // Harmonic half-time or double-time match!
     }
 
@@ -835,7 +834,7 @@ pub fn evaluate_submission_dj_intelligence(
     let mut is_exciting_contrast = false;
     let mut genre_score = if genre_match || sub_moods.iter().any(|m| m.eq_ignore_ascii_case(&primary_mood.id)) {
         reasons.push(format!("Genre fits {} mood palette", primary_mood.display_name));
-        8.0
+        13.0
     } else {
         let genre_name = sub_genres.first().map(|s| s.as_str()).unwrap_or("Different");
         reasons.push(format!("Cross-genre shift ({} vs {} mood)", genre_name, primary_mood.display_name));
@@ -1031,13 +1030,30 @@ pub fn evaluate_submission_dj_intelligence(
             }
         }
     } else if primary_mood.id == "baraat" {
-        if cand_prof.energy < 0.72 || (cand_prof.is_acoustic && !all_cand_genres.contains("dhol")) {
-            if is_intentional_recovery {
+        let is_low_or_devotional = cand_prof.energy < 0.74
+            || all_cand_genres.contains("romantic")
+            || all_cand_genres.contains("devotional")
+            || all_cand_genres.contains("bhajan")
+            || all_cand_genres.contains("ghazal")
+            || (cand_prof.is_acoustic && !all_cand_genres.contains("dhol"));
+        if is_low_or_devotional {
+            if is_intentional_recovery && !all_cand_genres.contains("devotional") {
                 reasons.push("Intentional processional breather / groom arrival pause supported".to_string());
             } else {
-                penalty_deduction += 25.0;
-                penalties.push(format!("Low energy ({:.0}%) or acoustic texture will deflate high-octane Baraat procession", cand_prof.energy * 100.0));
+                penalty_deduction += 26.0;
+                penalties.push(format!("Track energy ({:.0}%) or genre deflates high-octane Baraat procession", cand_prof.energy * 100.0));
             }
+        }
+    } else if primary_mood.id == "punjabi_tashan" || primary_mood.id == "desi_club" {
+        let clashes_with_high_party = !genre_match
+            && (all_cand_genres.contains("devotional")
+                || all_cand_genres.contains("bhajan")
+                || all_cand_genres.contains("acoustic")
+                || all_cand_genres.contains("ghazal")
+                || cand_prof.energy < 0.60);
+        if clashes_with_high_party && !is_intentional_recovery {
+            penalty_deduction += 22.0;
+            penalties.push(format!("Slow/devotional/acoustic track does not fit {} dancefloor vibe", primary_mood.display_name));
         }
     } else if primary_mood.id == "festival_mode" {
         if cand_prof.energy < 0.70 {
@@ -1086,9 +1102,9 @@ pub fn evaluate_submission_dj_intelligence(
         + cache_bonus
         - penalty_deduction;
 
-    // Normalizing against maximum theoretical score (~115.0) prevents artificial ceiling clamping at 100.0,
+    // Normalizing against maximum theoretical score (~120.0) prevents artificial ceiling clamping at 100.0,
     // preserving true candidate differentiation and tie-breaking for distinct DJ choices.
-    let normalized = (total / 115.0) * 100.0;
+    let normalized = (total / 120.0) * 100.0;
     let clamped_total = (normalized.clamp(0.0_f64, 100.0_f64) * 10.0).round() / 10.0;
 
     DetailedDjEvaluation {
@@ -1158,6 +1174,35 @@ pub fn compute_mood_energy_target(
     (base + progression_offset).clamp(0.35, 1.0)
 }
 
+/// Normalizes `(title, artist)` so duplicate uploads of the same song under different
+/// provider video IDs (e.g. official video vs lyrical/audio upload) are detected as repeats.
+fn normalized_track_identity(title: &str, artist: &str) -> Option<String> {
+    let strip_tag_suffix = |raw: &str| -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut depth = 0usize;
+        for ch in raw.chars() {
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => {
+                    if ch.is_alphanumeric() || ch.is_whitespace() {
+                        out.push(ch.to_ascii_lowercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+
+    let t = strip_tag_suffix(title);
+    if t.is_empty() {
+        return None;
+    }
+    let a = strip_tag_suffix(artist);
+    Some(format!("{}::{}", t, a))
+}
+
 /// Evaluates all queued room submissions and selects the highest-scoring NEXT PLAYABLE candidate
 /// WITHOUT ever interrupting an actively playing track, avoiding unnecessary repeats, and
 /// strictly refusing to select restricted/unavailable metadata-only tracks as playable.
@@ -1173,6 +1218,21 @@ pub fn select_next_submission_without_interrupting(
         .iter()
         .filter(|s| s.dj_status == "played" || s.dj_status == "playing")
         .map(|s| s.provider_video_id.as_str())
+        .collect();
+    let recently_played_identities: std::collections::HashSet<String> = submissions
+        .iter()
+        .filter(|s| s.dj_status == "played" || s.dj_status == "playing")
+        .filter_map(|s| normalized_track_identity(&s.title, &s.artist))
+        .collect();
+
+    let current_artist_lower = currently_playing
+        .map(|s| s.artist.to_lowercase())
+        .unwrap_or_default();
+    let recently_played_artists: std::collections::HashSet<String> = submissions
+        .iter()
+        .filter(|s| s.dj_status == "played")
+        .map(|s| s.artist.to_lowercase())
+        .filter(|a| !a.is_empty())
         .collect();
 
     let queued_candidates: Vec<&LocalRoomSubmission> = submissions
@@ -1194,9 +1254,21 @@ pub fn select_next_submission_without_interrupting(
                 &unplayed_owned,
             );
             let mut sc = eval.total_score;
-            let is_repeat = recently_played_videos.contains(s.provider_video_id.as_str());
+            let cand_identity = normalized_track_identity(&s.title, &s.artist);
+            let is_repeat = recently_played_videos.contains(s.provider_video_id.as_str())
+                || cand_identity
+                    .as_deref()
+                    .map(|id| recently_played_identities.contains(id))
+                    .unwrap_or(false);
             if is_repeat {
                 sc = (sc - 40.0).max(0.0);
+            } else {
+                let cand_artist = s.artist.to_lowercase();
+                if !current_artist_lower.is_empty() && cand_artist == current_artist_lower {
+                    sc = (sc - 8.0).max(0.0);
+                } else if recently_played_artists.contains(&cand_artist) {
+                    sc = (sc - 4.0).max(0.0);
+                }
             }
             let is_playable = s.acquisition_status == "cached_authorized" && s.cache_id.is_some();
             (s.id.clone(), sc, is_playable, is_repeat)
@@ -1315,8 +1387,10 @@ pub fn choose_technique_for_pair(
         _ => 0.0,
     };
 
-    // Strict safety fallback: never pretend accurate beat/phrase sync when BPM or analysis is missing
-    if !bpm_known || confidence < 0.45 {
+    // Strict safety fallback: never pretend accurate beat/phrase sync when BPM or local analysis is missing/unverified
+    let has_local_beat_evidence = candidate.metadata_source == "local_analysis"
+        && current.map(|c| c.metadata_source == "local_analysis").unwrap_or(true);
+    if !bpm_known || confidence < 0.45 || (!has_local_beat_evidence && dj_level >= DjLevel::Level3AdvancedPerformance) {
         if dj_level >= DjLevel::Level3AdvancedPerformance {
             return (
                 "echo_out_blend".to_string(),
@@ -1326,6 +1400,14 @@ pub fn choose_technique_for_pair(
         return (
             "safe_quick_cut".to_string(),
             "BPM or beat grid not yet verified — safe quick cut avoids off-beat trainwrecks.".to_string(),
+        );
+    }
+
+    // Stage F Fix: Do not recommend beat-synced performance FX (4-deck layer / beat roll) across wide tempo gaps or low confidence
+    if dj_level >= DjLevel::Level3AdvancedPerformance && (bpm_pct_diff > 0.10 || confidence < 0.70) {
+        return (
+            "echo_out_blend".to_string(),
+            "Tempo gap or analysis confidence limits beat-locked layering — using clean echo-out blend.".to_string(),
         );
     }
 
@@ -1440,6 +1522,11 @@ pub fn build_dj_recommendations(
         .filter(|s| s.dj_status == "played" || s.dj_status == "playing")
         .map(|s| s.provider_video_id.as_str())
         .collect();
+    let recently_played_identities: std::collections::HashSet<String> = submissions
+        .iter()
+        .filter(|s| s.dj_status == "played" || s.dj_status == "playing")
+        .filter_map(|s| normalized_track_identity(&s.title, &s.artist))
+        .collect();
 
     let unplayed_candidates: Vec<LocalRoomSubmission> = submissions
         .iter()
@@ -1541,8 +1628,13 @@ pub fn build_dj_recommendations(
             let mut reasons = eval.reasons;
             let mut score = eval.total_score;
 
-            // Artist & repeat diversity reasoning
-            let is_repeat = recently_played_videos.contains(s.provider_video_id.as_str());
+            // Artist & repeat diversity reasoning (including duplicate uploads with different video IDs)
+            let cand_identity = normalized_track_identity(&s.title, &s.artist);
+            let is_repeat = recently_played_videos.contains(s.provider_video_id.as_str())
+                || cand_identity
+                    .as_deref()
+                    .map(|id| recently_played_identities.contains(id))
+                    .unwrap_or(false);
             if is_repeat {
                 score = (score - 40.0).max(0.0);
                 reasons.push("Already played earlier (deprioritized)".to_string());
@@ -1568,7 +1660,9 @@ pub fn build_dj_recommendations(
                 );
             }
 
-            let clamped_conf = (confidence.clamp(0.15, 1.0) * 100.0).round() / 100.0;
+            // Never report near-1.0 confidence when beatgrid/phrases have not been locally analyzed
+            let conf_cap = if has_local_analysis { 1.0 } else { 0.65 };
+            let clamped_conf = (confidence.clamp(0.15, conf_cap) * 100.0).round() / 100.0;
             let (technique_id, technique_reason) = choose_technique_for_pair(
                 dj_level,
                 currently_playing,
@@ -1636,5 +1730,169 @@ pub fn build_dj_recommendations(
 
     recs.truncate(6);
     recs
+}
+
+#[cfg(test)]
+mod selector_calibration_tests {
+    use super::*;
+    use crate::dj::moods::get_mood_by_id;
+
+    fn mk_sub(id: &str, artist: &str, bpm: Option<f64>, key: Option<&str>, energy: Option<f64>, meta_src: &str) -> LocalRoomSubmission {
+        LocalRoomSubmission {
+            id: id.to_string(),
+            room_id: "r1".to_string(),
+            submitted_by_type: "host".to_string(),
+            submitted_by_id: "host".to_string(),
+            submitted_by_name: "Host".to_string(),
+            provider: "youtube".to_string(),
+            source_url: format!("https://youtube.com/watch?v={}", id),
+            provider_video_id: id.to_string(),
+            song_id: None,
+            title: format!("Title {}", id),
+            artist: artist.to_string(),
+            version_tag: "original".to_string(),
+            thumbnail_url: None,
+            duration_ms: Some(180_000),
+            bpm,
+            half_time_bpm: bpm.map(|b| b * 0.5),
+            double_time_bpm: bpm.map(|b| b * 2.0),
+            musical_key: None,
+            camelot_key: key.map(|k| k.to_string()),
+            overall_energy: energy,
+            danceability: Some(0.8),
+            genre_tags_json: "[\"Bollywood\"]".to_string(),
+            mood_tags_json: "[\"shaadi\"]".to_string(),
+            metadata_source: meta_src.to_string(),
+            acquisition_status: "cached_authorized".to_string(),
+            acquisition_note: None,
+            dj_status: "queued_for_dj".to_string(),
+            dj_score: 0.0,
+            local_cache_path: None,
+            cache_id: Some(format!("c_{}", id)),
+            lifecycle_stage: "cached".to_string(),
+            queue_position: None,
+            is_opening_sequence: false,
+            is_protected: false,
+            is_vetoed: false,
+            vetoed_at: None,
+            meaningful_exposure_sec: 0.0,
+            hook_exposure_sec: 0.0,
+            listening_seconds: 0.0,
+            active_deck_id: None,
+            cache_lock_count: 0,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn bpm_compatibility_is_symmetric() {
+        for &(a, b) in &[(100.0, 108.0), (120.0, 128.0), (68.0, 140.0), (96.0, 128.0), (124.0, 126.0), (90.0, 135.0)] {
+            let ab = calculate_bpm_compatibility(a, b);
+            let ba = calculate_bpm_compatibility(b, a);
+            assert!((ab - ba).abs() < 1e-9, "asymmetric for ({}, {}): {} vs {}", a, b, ab, ba);
+        }
+        assert!(calculate_bpm_compatibility(90.0, 135.0) < 0.60);
+    }
+
+    #[test]
+    fn recommendations_cap_confidence_without_local_analysis() {
+        let mood = get_mood_by_id("shaadi").unwrap();
+        let unanalyzed = mk_sub("u1", "Artist A", Some(122.0), Some("8A"), Some(0.76), "global_catalogue");
+        let analyzed = mk_sub("a1", "Artist B", Some(122.0), Some("8A"), Some(0.76), "local_analysis");
+        let recs = build_dj_recommendations(&[unanalyzed, analyzed], &mood, None, 0.76, DjLevel::Level2SmartMixing);
+        let r_un = recs.iter().find(|r| r.submission_id == "u1").unwrap();
+        let r_an = recs.iter().find(|r| r.submission_id == "a1").unwrap();
+        assert!(r_un.confidence <= 0.65, "expected <= 0.65 for unanalyzed track, got {}", r_un.confidence);
+        assert!(r_an.confidence > r_un.confidence);
+    }
+
+    #[test]
+    fn auto_selection_prefers_fresh_artist_over_back_to_back_same_artist() {
+        let mood = get_mood_by_id("shaadi").unwrap();
+        let mut playing = mk_sub("cur", "Same Artist", Some(120.0), Some("8A"), Some(0.76), "local_analysis");
+        playing.dj_status = "playing".to_string();
+        let same_artist = mk_sub("same", "Same Artist", Some(120.0), Some("8A"), Some(0.76), "local_analysis");
+        let fresh_artist = mk_sub("fresh", "Different Artist", Some(120.0), Some("8A"), Some(0.76), "local_analysis");
+
+        let (_scores, next_id) = select_next_submission_without_interrupting(
+            &[playing, same_artist, fresh_artist],
+            &mood,
+            None,
+            0.76,
+        );
+        assert_eq!(next_id.as_deref(), Some("fresh"));
+    }
+
+    #[test]
+    fn duplicate_song_different_video_id_is_treated_as_repeat() {
+        let mood = get_mood_by_id("baraat").unwrap();
+        let mut played = mk_sub("LYnHyygU7xE", "Sharry Mann, Mista Baaz", Some(166.7), Some("5A"), Some(0.98), "local_analysis");
+        played.title = "3 Peg".to_string();
+        played.dj_status = "played".to_string();
+
+        let mut playing = mk_sub("cur", "Other Artist", Some(130.0), Some("8A"), Some(0.90), "local_analysis");
+        playing.title = "Current Anthem".to_string();
+        playing.dj_status = "playing".to_string();
+
+        let mut dup = mk_sub("hzTg4zPBtDU", "Sharry Mann, Mista Baaz", Some(165.1), Some("8B"), Some(0.98), "local_analysis");
+        dup.title = "3 Peg (Official Video)".to_string();
+
+        let mut fresh = mk_sub("fresh1", "Fresh Artist", Some(128.0), Some("8A"), Some(0.85), "local_analysis");
+        fresh.title = "Fresh Track".to_string();
+
+        let (scores, next_id) = select_next_submission_without_interrupting(
+            &[played.clone(), playing.clone(), dup.clone(), fresh.clone()],
+            &mood,
+            None,
+            0.94,
+        );
+        assert_eq!(next_id.as_deref(), Some("fresh1"), "must pick fresh track over duplicate upload of 3 Peg");
+        let s_dup = scores.iter().find(|(id, _)| id == "hzTg4zPBtDU").unwrap().1;
+        let s_fresh = scores.iter().find(|(id, _)| id == "fresh1").unwrap().1;
+        assert!(s_dup < s_fresh, "duplicate score ({}) must be penalized below fresh ({})", s_dup, s_fresh);
+
+        let recs = build_dj_recommendations(
+            &[played, playing, dup, fresh],
+            &mood,
+            None,
+            0.94,
+            DjLevel::Level3AdvancedPerformance,
+        );
+        let r_dup = recs.iter().find(|r| r.submission_id == "hzTg4zPBtDU").unwrap();
+        assert!(r_dup.reasons.iter().any(|r| r.contains("Already played earlier")));
+    }
+
+    #[test]
+    fn baraat_and_punjabi_tashan_penalize_devotional_and_ballad_tracks() {
+        let mut playing = mk_sub("cur", "Host DJ", Some(128.0), Some("8A"), Some(0.88), "local_analysis");
+        playing.dj_status = "playing".to_string();
+
+        let mut devotional = mk_sub("devo", "Sachet", Some(128.0), Some("8A"), Some(0.85), "local_analysis");
+        devotional.title = "Namo Namo".to_string();
+        devotional.genre_tags_json = r#"["Devotional","Romantic","Acoustic"]"#.to_string();
+        devotional.mood_tags_json = r#"["devotional"]"#.to_string();
+
+        let mut punjabi_banger = mk_sub("punj", "Sukhbir", Some(134.0), Some("6A"), Some(0.90), "local_analysis");
+        punjabi_banger.title = "Sauda Khara Khara".to_string();
+        punjabi_banger.genre_tags_json = r#"["Punjabi","Bhangra","Dance"]"#.to_string();
+        punjabi_banger.mood_tags_json = r#"["baraat","punjabi_tashan","shaadi"]"#.to_string();
+
+        for mood_id in &["baraat", "punjabi_tashan", "desi_club"] {
+            let mood = get_mood_by_id(mood_id).unwrap();
+            let (_scores, next_id) = select_next_submission_without_interrupting(
+                &[playing.clone(), devotional.clone(), punjabi_banger.clone()],
+                &mood,
+                None,
+                0.90,
+            );
+            assert_eq!(
+                next_id.as_deref(),
+                Some("punj"),
+                "mood {} must choose Punjabi banger over devotional track despite exact Camelot match",
+                mood_id
+            );
+        }
+    }
 }
 

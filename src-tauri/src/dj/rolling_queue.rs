@@ -242,7 +242,17 @@ pub fn build_pairwise_plan_from_engine(
     let lvl = DjLevel::from_i32(room.dj_level);
     let primary_mood = get_mood_preset(&room.primary_mood_id)
         .unwrap_or_else(|| get_all_mood_presets().into_iter().next().unwrap());
-    let target_energy = compute_mood_energy_target(&primary_mood, 0.0);
+    let elapsed_mins = room
+        .started_at
+        .map(|s| ((created_at - s).max(0) as f64) / 60_000.0)
+        .unwrap_or(0.0);
+    let target_energy = compute_mood_energy_target(&primary_mood, elapsed_mins);
+    let recent_techniques: Vec<String> = db
+        .get_recent_transition_outcomes(&room.room_id, 5)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|o| o.actual_technique)
+        .collect();
     let out_in = build_track_transition_input(from_sub, 0, db);
     let inc_in = build_track_transition_input(to_sub, 1, db);
     let has_real_profiles = out_in.timing_profile.is_some() && inc_in.timing_profile.is_some();
@@ -251,7 +261,7 @@ pub fn build_pairwise_plan_from_engine(
         dj_level: lvl,
         mood_id: room.primary_mood_id.clone(),
         target_energy,
-        recent_techniques: Vec::new(),
+        recent_techniques,
         tempo_policy: TempoQualityPolicy::for_dj_level(lvl),
     };
     let decision = plan_dj_transition(&out_in, &inc_in, &party_ctx);
@@ -607,10 +617,14 @@ impl RollingQueueManager {
             .filter(|s| !used_ids.contains(&s.id))
             .collect();
 
-        // Score remaining candidates against context & energy
+        // Score remaining candidates against context, energy & artist variety
+        let playing_artist_lower = ordered_queue
+            .first()
+            .map(|p| p.artist.to_lowercase())
+            .unwrap_or_default();
         let guest_diversity_boost = db.get_room_adaptation_value(room_id, "guest_diversity_boost").unwrap_or(None).unwrap_or(0.35);
         for sub in &mut mutable_pool {
-            let score = score_local_submission_for_dj(
+            let mut score = score_local_submission_for_dj(
                 sub,
                 &primary_mood,
                 secondary_mood.as_ref(),
@@ -618,9 +632,12 @@ impl RollingQueueManager {
                 playing_camelot.as_deref(),
                 target_energy,
             );
-            // Boost guest requests with bounded guest diversity adaptation
+            if !playing_artist_lower.is_empty() && sub.artist.to_lowercase() == playing_artist_lower {
+                score = (score - 8.0).max(0.0);
+            }
+            // Boost guest requests with bounded guest diversity adaptation (score scale is 0.0..100.0)
             let guest_boost = if sub.submitted_by_type == "guest" { guest_diversity_boost } else { 0.0 };
-            sub.dj_score = (score + guest_boost).clamp(0.0, 1.0);
+            sub.dj_score = (score + guest_boost).clamp(0.0, 100.0);
         }
 
         // Stability rule: check if existing mutable tracks are already ordered adequately
@@ -1093,6 +1110,103 @@ mod stage4_authoritative_contract_tests {
         assert_eq!(loaded_outcomes[0].beatmix_or_fallback, "beatmix");
         assert!(loaded_outcomes[0].hook_verified);
         assert!(!loaded_outcomes[0].max_exposure_enforced);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_rolling_queue_preserves_0_100_dj_score_scale_and_artist_variety() {
+        let dir = std::env::temp_dir().join(format!("dhun_rq_score_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::new(&dir.join("test.db")).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let room = LocalPartyRoom {
+            room_id: "room_rq_score".to_string(),
+            room_code: "SCORE1".to_string(),
+            party_name: "Score Scale Test".to_string(),
+            status: "live".to_string(),
+            dj_level: 2,
+            primary_mood_id: "desi_club".to_string(),
+            secondary_mood_id: None,
+            host_token_hash: "hash_host".to_string(),
+            room_access_token_hash: "hash_access".to_string(),
+            created_at: now,
+            started_at: Some(now),
+            closed_at: None,
+            updated_at: now,
+            party_size: "6-25".to_string(),
+            attendee_count: 10,
+            target_cache_capacity: 25,
+            music_style: None,
+            queue_revision: 1,
+        };
+        db.create_local_party_room(&room).unwrap();
+
+        let mk_sub = |id: &str, artist: &str, bpm: f64, key: &str, pos: i32| LocalRoomSubmission {
+            id: id.to_string(),
+            room_id: room.room_id.clone(),
+            submitted_by_type: "host".to_string(),
+            submitted_by_id: "host".to_string(),
+            submitted_by_name: "Host".to_string(),
+            provider: "youtube".to_string(),
+            source_url: format!("https://youtube.com/watch?v={}", id),
+            provider_video_id: id.to_string(),
+            song_id: None,
+            title: format!("Track {}", id),
+            artist: artist.to_string(),
+            version_tag: "original".to_string(),
+            thumbnail_url: None,
+            duration_ms: Some(180_000),
+            bpm: Some(bpm),
+            half_time_bpm: Some(bpm * 0.5),
+            double_time_bpm: Some(bpm * 2.0),
+            musical_key: None,
+            camelot_key: Some(key.to_string()),
+            overall_energy: Some(0.85),
+            danceability: Some(0.85),
+            genre_tags_json: "[\"Desi Remix\"]".to_string(),
+            mood_tags_json: "[\"desi_club\"]".to_string(),
+            metadata_source: "test".to_string(),
+            acquisition_status: "cached_authorized".to_string(),
+            acquisition_note: None,
+            dj_status: if pos == 0 { "playing" } else { "queued_for_dj" }.to_string(),
+            dj_score: 0.0,
+            local_cache_path: None,
+            cache_id: None,
+            lifecycle_stage: "cached".to_string(),
+            queue_position: if pos < 3 { Some(pos) } else { None },
+            is_opening_sequence: pos < 3,
+            is_protected: pos < 3,
+            is_vetoed: false,
+            vetoed_at: None,
+            meaningful_exposure_sec: 0.0,
+            hook_exposure_sec: 0.0,
+            listening_seconds: 0.0,
+            active_deck_id: None,
+            cache_lock_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+
+        for s in [
+            mk_sub("p0", "Artist Alpha", 128.0, "8A", 0),
+            mk_sub("p1", "Artist Beta", 128.0, "8A", 1),
+            mk_sub("p2", "Artist Gamma", 128.0, "8A", 2),
+            mk_sub("m_same_artist", "Artist Alpha", 128.0, "8A", 3),
+            mk_sub("m_fresh_artist", "Artist Delta", 128.0, "8A", 4),
+            mk_sub("m_clash", "Artist Zeta", 90.0, "2A", 5),
+        ] {
+            db.insert_local_room_submission(&s).unwrap();
+        }
+
+        let snap = RollingQueueManager::reconcile_rolling_queue(&room.room_id, &db, &room).unwrap();
+        assert_eq!(snap.mutable_queue.len(), 3);
+        // Previously clamped to 1.0 for every track! Now preserves real 0..100 differentiation.
+        assert!(snap.mutable_queue[0].dj_score > 10.0, "expected 0..100 score, got {}", snap.mutable_queue[0].dj_score);
+        assert_eq!(snap.mutable_queue[0].id, "m_fresh_artist");
+        assert!(snap.mutable_queue[0].dj_score > snap.mutable_queue[1].dj_score);
+        assert!(snap.mutable_queue[1].dj_score > snap.mutable_queue[2].dj_score);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

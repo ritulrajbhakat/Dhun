@@ -122,6 +122,7 @@ export interface WebAudioDeckStatus {
   artist: string | null;
   isLoaded: boolean;
   isPlaying: boolean;
+  isPaused?: boolean;
   positionSec: number;
   durationSec: number;
   bpm: number | null;
@@ -129,6 +130,30 @@ export interface WebAudioDeckStatus {
   sectionLabel?: string | null;
   cueInSec?: number;
   cueOutSec?: number;
+}
+
+export interface DeckDspTelemetry {
+  deckId: number;
+  isLoaded: boolean;
+  isPlaying: boolean;
+  isPaused: boolean;
+  transitionTriggered: boolean;
+  positionSec: number;
+  durationSec: number;
+  playbackRate: number;
+  channelGain: number;
+  crossfadeGain: number;
+  eqLowDb: number;
+  eqMidDb: number;
+  eqHighDb: number;
+  filterType: BiquadFilterType;
+  filterFreqHz: number;
+  filterQ: number;
+  gateGain: number;
+  echoSend: number;
+  echoFeedback: number;
+  echoDelaySec: number;
+  rmsGainFactor: number;
 }
 
 export interface AutoDjEngineCallbacks {
@@ -164,8 +189,13 @@ export const TECHNIQUE_LABELS: Record<string, string> = {
   echo_freeze_drop: 'Echo Freeze Drop',
   tempo_ramp_bridge: 'Tempo Ramp Bridge',
   creative_mashup_layer: 'Creative Dual-Deck Mashup Layer',
-  bass_swap: 'Timed Bass Swap',
-  quick_cut: 'Safe Quick Cut',
+  bass_swap: 'Bass Swap',
+  quick_cut: 'Quick Cut',
+  smooth_crossfade: 'Smooth Crossfade',
+  echo_out: 'Echo Out',
+  filter_transition: 'Filter Transition',
+  beatmix: 'Beatmix',
+  drop_transition: 'Drop Transition',
   phrase_sync: 'Phrase-Aligned Long Blend',
   filter_sweep: 'Resonant Filter Sweep Drop',
 };
@@ -214,10 +244,18 @@ function normalizeTechniqueName(raw: string): DjTechniqueId {
       return 'timed_bass_swap';
     case 'quick_cut':
       return 'safe_quick_cut';
+    case 'smooth_crossfade':
     case 'phrase_sync':
       return 'phrase_long_blend';
+    case 'echo_out':
+      return 'echo_out_blend';
+    case 'filter_transition':
     case 'filter_sweep':
       return 'filter_sweep_drop';
+    case 'beatmix':
+      return 'eq3_handover';
+    case 'drop_transition':
+      return 'filtered_buildup_drop';
     default:
       return (TECHNIQUE_LABELS[raw] ? raw : 'eq3_handover') as DjTechniqueId;
   }
@@ -227,20 +265,53 @@ function normalizeTechniqueName(raw: string): DjTechniqueId {
  * Computes RMS loudness normalization factor for an AudioBuffer so Level 2+ gain matching
  * prevents abrupt volume jumps between differently mastered tracks.
  */
-function computeBufferRmsGain(buffer: AudioBuffer): number {
-  const ch = buffer.getChannelData(0);
-  const step = Math.max(1, Math.floor(ch.length / 20000));
+function computeBufferRmsGain(buffer: AudioBuffer, cueInSec: number = 0): number {
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0;
+  const step = Math.max(1, Math.floor(ch0.length / 25000));
   let sumSq = 0;
   let count = 0;
-  for (let i = 0; i < ch.length; i += step) {
-    const s = ch[i];
-    sumSq += s * s;
-    count += 1;
+  for (let i = 0; i < ch0.length; i += step) {
+    const l = ch0[i];
+    const r = ch1[i];
+    const energy = 0.5 * (l * l + r * r);
+    // Ignore silent intros/outros (< -46 dBFS) so active loudness is measured accurately
+    if (energy > 0.000025) {
+      sumSq += energy;
+      count += 1;
+    }
   }
-  const rms = Math.sqrt(sumSq / Math.max(1, count));
-  if (rms < 0.01) return 1.0;
-  // Target steady club loudness RMS ~0.20, safely clamped between -6 dB and +6 dB
-  return Math.max(0.5, Math.min(2.0, 0.2 / rms));
+  const bodyRms = Math.sqrt(sumSq / Math.max(1, count));
+  if (bodyRms < 0.01) return 1.0;
+
+  // V3: Blend global active-body RMS with local entry-window RMS (first 8s after cueInSec)
+  // so quiet ambient intros/verses do not collapse -6 to -10 dB on entry.
+  const entryStart = Math.max(0, Math.floor(cueInSec * buffer.sampleRate));
+  const entryEnd = Math.min(ch0.length, entryStart + Math.floor(8.0 * buffer.sampleRate));
+  let eSum = 0;
+  let eCount = 0;
+  let ePeak = 0;
+  const eStep = Math.max(1, Math.floor((entryEnd - entryStart) / 4000));
+  for (let i = entryStart; i < entryEnd; i += eStep) {
+    const l = ch0[i];
+    const r = ch1[i];
+    const energy = 0.5 * (l * l + r * r);
+    if (energy > 0.000025) {
+      eSum += energy;
+      eCount += 1;
+    }
+    const pk = Math.max(Math.abs(l), Math.abs(r));
+    if (pk > ePeak) ePeak = pk;
+  }
+  const entryRms = eCount > 0 ? Math.sqrt(eSum / eCount) : bodyRms;
+  // Anchor RMS normalization primarily to the active body (preventing quiet intros from boosting
+  // later choruses and loud drop entries from being pulled -5 to -8 dB below outgoing tracks).
+  const anchoredEntryRms = Math.max(entryRms, bodyRms * 0.72);
+  const effectiveRms = eCount > 0 ? (bodyRms * 0.75 + anchoredEntryRms * 0.25) : bodyRms;
+  const desired = Math.max(0.35, Math.min(2.0, 0.185 / Math.max(effectiveRms, 0.01)));
+  // Safety cap trusts the master DynamicsCompressor while preventing severe >+2 dB clipping
+  const peakSafeCap = ePeak > 0.01 ? Math.max(0.75, 1.02 / ePeak) : 2.0;
+  return Math.max(0.35, Math.min(desired, peakSafeCap));
 }
 
 /**
@@ -393,8 +464,8 @@ export function planMusicalPerformanceWindow(
         !hasBpm
           ? 'BPM unverified — playing within 180s max exposure cap without forced section cuts.'
           : safeDur < 24
-          ? 'Short track (<24s) — playing full duration without section trimming.'
-          : 'Section confidence below threshold — safe phrase fallback capped at 180s.',
+            ? 'Short track (<24s) — playing full duration without section trimming.'
+            : 'Section confidence below threshold — safe phrase fallback capped at 180s.',
       intraTrackJump: null,
     };
   }
@@ -559,6 +630,7 @@ export class FourDeckWebAudioEngine {
   private lastReportedSchedulePlanId: string | null = null;
   private lastRecoveryKey: string | null = null;
   private lastRecoveryAtMs: number = 0;
+  private calibrationMode = false;
 
   private getPlanVersionKey(p: PairwiseTransitionPlanRecord): string {
     return `${p.id}::rev_${p.queue_revision ?? 1}::lvl_${p.dj_level ?? this.djLevel}::mood_${p.mood_id || this.activeMoodId}`;
@@ -734,6 +806,45 @@ export class FourDeckWebAudioEngine {
 
   public setTargetEnergy(energy: number): void {
     this.targetEnergy = Math.max(0.2, Math.min(1.0, energy));
+  }
+
+  /** Enables isolated Mix Lab calibration mode so automatic party scheduling never hijacks manual auditions. */
+  public setCalibrationMode(enabled: boolean): void {
+    this.calibrationMode = enabled;
+    if (enabled) {
+      this.cancelPendingTransition('mix_lab_calibration_mode');
+    }
+  }
+
+  /** Sets explicit cue-in/cue-out bounds on a loaded deck without altering the decoded buffer. */
+  public setDeckCueRange(deckId: number, cueInSec: number, cueOutSec: number): void {
+    const deck = this.decks[deckId];
+    if (!deck || !deck.buffer) return;
+    const dur = deck.buffer.duration;
+    deck.cueInSec = Math.max(0, Math.min(dur - 0.5, cueInSec));
+    deck.cueOutSec = Math.max(deck.cueInSec + 1.0, Math.min(dur, cueOutSec));
+    if (!deck.isPlaying) {
+      deck.offsetSec = deck.cueInSec;
+      deck.pausedAtPosSec = deck.cueInSec;
+      this.emitSnapshots();
+    }
+  }
+
+  /** Resets DSP nodes, cancels scheduled transitions, and stops decks cleanly in calibration mode while retaining buffers. */
+  public resetCalibrationDecks(): void {
+    for (const deck of this.decks) {
+      this.stopDeck(deck.deckId, true, true);
+      if (this.ctx) {
+        this.resetDeckDsp(deck, this.ctx.currentTime);
+        deck.crossfadeGain.gain.setValueAtTime(deck.deckId === 0 ? 1.0 : 0.0, this.ctx.currentTime);
+      }
+      deck.isPaused = false;
+      deck.transitionTriggered = false;
+      deck.offsetSec = 0;
+      deck.pausedAtPosSec = 0;
+    }
+    this.scheduledExecutionKey = null;
+    this.emitSnapshots();
   }
 
   public getActiveTransitionPlan(): TransitionDecisionPlan | null {
@@ -956,10 +1067,10 @@ export class FourDeckWebAudioEngine {
         status === 'interrupted'
           ? 'interrupted'
           : status === 'degraded' || status === 'failed'
-          ? 'fallback'
-          : Boolean(plan.beatmix_verified)
-          ? 'beatmix'
-          : 'fallback',
+            ? 'fallback'
+            : Boolean(plan.beatmix_verified)
+              ? 'beatmix'
+              : 'fallback',
       queue_revision: plan.queue_revision ?? this.activeQueueRevision,
     });
   }
@@ -1261,7 +1372,7 @@ export class FourDeckWebAudioEngine {
     }
 
     deck.buffer = decoded;
-    deck.rmsGainFactor = computeBufferRmsGain(decoded);
+    deck.rmsGainFactor = computeBufferRmsGain(decoded, plan.cueInSec);
     deck.meta = meta;
     deck.cueInSec = plan.cueInSec;
     deck.cueOutSec = plan.cueOutSec;
@@ -1301,6 +1412,9 @@ export class FourDeckWebAudioEngine {
     deck.eqLow.gain.cancelScheduledValues(now);
     deck.eqMid.gain.cancelScheduledValues(now);
     deck.eqHigh.gain.cancelScheduledValues(now);
+    deck.eqLow.gain.value = 0;
+    deck.eqMid.gain.value = 0;
+    deck.eqHigh.gain.value = 0;
     deck.eqLow.gain.setValueAtTime(0, now);
     deck.eqMid.gain.setValueAtTime(0, now);
     deck.eqHigh.gain.setValueAtTime(0, now);
@@ -1319,8 +1433,9 @@ export class FourDeckWebAudioEngine {
     deck.echoFeedback.gain.cancelScheduledValues(now);
     deck.echoFeedback.gain.setValueAtTime(0.0, now);
 
-    // Apply automatic RMS gain matching on Level 2+ (Level 1 uses unity 1.0 manual gain)
-    const gainTarget = this.djLevel >= 2 ? deck.rmsGainFactor : 1.0;
+    // Apply automatic active-audio RMS gain normalization across ALL DJ levels (1–4)
+    // so Level 1 transitions do not jump +9 dB or clip hyper-compressed masters.
+    const gainTarget = deck.rmsGainFactor;
     deck.channelGain.gain.cancelScheduledValues(now);
     deck.channelGain.gain.setValueAtTime(gainTarget, now);
   }
@@ -1390,12 +1505,15 @@ export class FourDeckWebAudioEngine {
         deck.isPlaying = false;
         deck.isPaused = false;
         deck.isLayering = false;
+        deck.transitionTriggered = false;
         deck.sourceNode = null;
-        deck.buffer = null;
-        deck.meta = null;
+        if (!this.calibrationMode) {
+          deck.buffer = null;
+          deck.meta = null;
+          deck.cueInSec = 0;
+          deck.cueOutSec = 0;
+        }
         deck.offsetSec = 0;
-        deck.cueInSec = 0;
-        deck.cueOutSec = 0;
         this.emitSnapshots();
         if (!wasLayer) {
           this.callbacks.onTrackEnded?.(deckId, finishedSubmissionId, deck.listeningSeconds, deck.hookExposureSec);
@@ -1460,7 +1578,7 @@ export class FourDeckWebAudioEngine {
     if (!deck.buffer || !deck.meta) return false;
     const clampedPos = Math.max(0, Math.min(deck.buffer.duration - 0.8, positionSec));
     this.cancelPendingTransition('host_seek');
-    if (deck.isPaused) {
+    if (deck.isPaused || (this.calibrationMode && !deck.isPlaying)) {
       deck.pausedAtPosSec = clampedPos;
       deck.offsetSec = clampedPos;
       this.emitSnapshots();
@@ -1485,7 +1603,7 @@ export class FourDeckWebAudioEngine {
     return true;
   }
 
-  public stopDeck(deckId: number, suppressCallback: boolean = true): void {
+  public stopDeck(deckId: number, suppressCallback: boolean = true, retainBuffer: boolean = false): void {
     if (deckId < 0 || deckId >= this.decks.length) return;
     const deck = this.decks[deckId];
     if (deck.cleanupTimer) {
@@ -1512,12 +1630,17 @@ export class FourDeckWebAudioEngine {
       deck.echoFeedback.gain.setValueAtTime(0.0, now);
     }
     deck.isPlaying = false;
+    deck.isPaused = false;
     deck.isLayering = false;
-    deck.buffer = null;
-    deck.meta = null;
+    deck.transitionTriggered = false;
+    const keepAudio = retainBuffer || this.calibrationMode;
+    if (!keepAudio) {
+      deck.buffer = null;
+      deck.meta = null;
+      deck.cueInSec = 0;
+      deck.cueOutSec = 0;
+    }
     deck.offsetSec = 0;
-    deck.cueInSec = 0;
-    deck.cueOutSec = 0;
     this.maybeStopClockMonitor();
     this.emitSnapshots();
     if (!suppressCallback && !wasLayer && prevSubId) {
@@ -1567,7 +1690,7 @@ export class FourDeckWebAudioEngine {
       ? Math.max(0.3, Math.min(plan.duration_sec, playableSpan * 0.45))
       : Math.max(0.8, Math.min(durationSec, playableSpan * 0.35));
     if (!plan) {
-      if (technique === 'safe_quick_cut') dur = 0.32;
+      if (technique === 'safe_quick_cut') dur = 0.16;
       else if (technique === 'backspin_cut') dur = Math.min(1.1, beatSec * 2);
       else if (technique === 'phrase_long_blend') dur = Math.min(12.0, Math.max(dur, 8.0), playableSpan * 0.35);
       else if (technique === 'four_deck_layer' || technique === 'creative_mashup_layer') {
@@ -1591,9 +1714,9 @@ export class FourDeckWebAudioEngine {
     };
 
     anchorParam(fromDeck.crossfadeGain.gain, Math.max(0.01, fromDeck.crossfadeGain.gain.value || 1.0));
-    anchorParam(fromDeck.eqLow.gain);
-    anchorParam(fromDeck.eqMid.gain);
-    anchorParam(fromDeck.eqHigh.gain);
+    anchorParam(fromDeck.eqLow.gain, 0.0);
+    anchorParam(fromDeck.eqMid.gain, 0.0);
+    anchorParam(fromDeck.eqHigh.gain, 0.0);
     anchorParam(fromDeck.gateGain.gain, 1.0);
     anchorParam(fromDeck.echoSend.gain, 0.0);
     anchorParam(fromDeck.echoFeedback.gain, 0.0);
@@ -1747,13 +1870,12 @@ export class FourDeckWebAudioEngine {
         break;
       }
 
-      case 'filter_sweep_drop':
-      case 'filtered_buildup_drop': {
-        // Level 2/3: resonant HPF tension sweep on outgoing -> full-bass drop on incoming
+      case 'filter_sweep_drop': {
+        // Level 2/3: resonant HPF tension sweep on outgoing -> progressive low-end bloom on incoming
         const isExcitement = plan?.musical_purpose === 'build_excitement';
         const isBreathingRoom = plan?.musical_purpose === 'create_breathing_room';
         const baseQ = plan?.eq_bass_handover_schedule?.filter_resonance_q ?? 1.414;
-        const peakQ = technique === 'filtered_buildup_drop' ? 6.2 : isExcitement ? 4.8 : Math.max(3.2, baseQ * 2.5);
+        const peakQ = isExcitement ? 4.8 : Math.max(3.6, baseQ * 2.5);
 
         if (isBreathingRoom) {
           // Low-pass warm softening into peaceful/calm incoming track
@@ -1775,12 +1897,55 @@ export class FourDeckWebAudioEngine {
         fromDeck.crossfadeGain.gain.setValueAtTime(1.0, now + dur * 0.85);
         fromDeck.crossfadeGain.gain.linearRampToValueAtTime(0.0, now + dur);
 
-        toDeck.crossfadeGain.gain.linearRampToValueAtTime(0.35, now + dur * 0.78);
-        toDeck.crossfadeGain.gain.linearRampToValueAtTime(1.0, now + dur * 0.9);
+        const suppressSweepBleed =
+          plan?.bpm_relationship === 'no_beatmatch' ||
+          plan?.vocal_handover_type === 'competing_lead_vocals' ||
+          plan?.vocal_overlap_policy === 'avoid_vocal_clash';
+        if (suppressSweepBleed) {
+          toDeck.crossfadeGain.gain.setValueAtTime(0.0, now + dur * 0.72);
+          toDeck.crossfadeGain.gain.linearRampToValueAtTime(1.0, now + dur * 0.90);
+        } else {
+          toDeck.crossfadeGain.gain.linearRampToValueAtTime(0.35, now + dur * 0.78);
+          toDeck.crossfadeGain.gain.linearRampToValueAtTime(1.0, now + dur * 0.9);
+        }
 
         toDeck.eqLow.gain.setValueAtTime(-26, now);
         toDeck.eqLow.gain.setValueAtTime(-26, now + dur * 0.84);
         toDeck.eqLow.gain.linearRampToValueAtTime(0, now + dur * 0.92);
+        break;
+      }
+
+      case 'filtered_buildup_drop': {
+        // Level 3+: tense HPF sweep + bass strip + echo throw -> crisp 1/16th breath cut -> full-bass incoming drop slam
+        cleanupGraceSec = 1.6;
+        const dropAt = now + dur * 0.88;
+        const breathAt = Math.max(now + 0.05, dropAt - Math.min(0.11, beatSec * 0.22));
+
+        fromDeck.filter.type = 'highpass';
+        fromDeck.filter.Q.cancelScheduledValues(now);
+        fromDeck.filter.Q.setValueAtTime(5.2, now);
+        fromDeck.filter.frequency.cancelScheduledValues(now);
+        fromDeck.filter.frequency.setValueAtTime(90, now);
+        fromDeck.filter.frequency.exponentialRampToValueAtTime(5800, breathAt);
+
+        fromDeck.eqLow.gain.linearRampToValueAtTime(-26, breathAt);
+        fromDeck.echoDelay.delayTime.setValueAtTime(Math.max(0.14, Math.min(0.45, beatSec * 0.5)), now);
+        fromDeck.echoFeedback.gain.setValueAtTime(0.48, now);
+        fromDeck.echoSend.gain.setValueAtTime(0.0, now);
+        fromDeck.echoSend.gain.linearRampToValueAtTime(0.58, breathAt);
+        fromDeck.echoSend.gain.linearRampToValueAtTime(0.0, dropAt + 0.08);
+        fromDeck.echoFeedback.gain.setValueAtTime(0.48, dropAt);
+        fromDeck.echoFeedback.gain.linearRampToValueAtTime(0.0, now + dur + 1.35);
+
+        fromDeck.crossfadeGain.gain.setValueAtTime(1.0, Math.max(now, breathAt - 0.05));
+        fromDeck.crossfadeGain.gain.linearRampToValueAtTime(0.0, breathAt);
+
+        toDeck.eqLow.gain.setValueAtTime(-24, now);
+        toDeck.eqLow.gain.setValueAtTime(-24, breathAt);
+        toDeck.eqLow.gain.linearRampToValueAtTime(0, dropAt + 0.025);
+        toDeck.crossfadeGain.gain.setValueAtTime(0.0, now);
+        toDeck.crossfadeGain.gain.setValueAtTime(0.0, breathAt);
+        toDeck.crossfadeGain.gain.linearRampToValueAtTime(1.0, dropAt + 0.025);
         break;
       }
 
@@ -1790,8 +1955,8 @@ export class FourDeckWebAudioEngine {
         const delayTime = Math.max(0.18, Math.min(0.75, beatSec * 0.75));
         fromDeck.echoDelay.delayTime.setValueAtTime(delayTime, now);
         fromDeck.echoFeedback.gain.setValueAtTime(0.56, now);
-        fromDeck.echoSend.gain.linearRampToValueAtTime(0.8, mid);
-        fromDeck.echoSend.gain.setValueAtTime(0.8, mid + beatSec * 0.4);
+        fromDeck.echoSend.gain.linearRampToValueAtTime(0.85, mid);
+        fromDeck.echoSend.gain.setValueAtTime(0.85, mid + beatSec * 0.4);
         fromDeck.echoSend.gain.linearRampToValueAtTime(0.0, now + dur);
         fromDeck.echoFeedback.gain.setValueAtTime(0.56, now + dur * 0.8);
         fromDeck.echoFeedback.gain.linearRampToValueAtTime(0.0, now + dur + 2.2);
@@ -1799,7 +1964,9 @@ export class FourDeckWebAudioEngine {
         fromDeck.crossfadeGain.gain.setValueAtTime(1.0, mid);
         fromDeck.crossfadeGain.gain.linearRampToValueAtTime(0.0, mid + 0.12);
 
-        toDeck.crossfadeGain.gain.linearRampToValueAtTime(1.0, mid + 0.15);
+        toDeck.crossfadeGain.gain.setValueAtTime(0.0, now);
+        toDeck.crossfadeGain.gain.setValueAtTime(0.0, Math.max(now, mid - 0.18));
+        toDeck.crossfadeGain.gain.linearRampToValueAtTime(1.0, mid + 0.24);
         break;
       }
 
@@ -1997,8 +2164,9 @@ export class FourDeckWebAudioEngine {
     // do not stay silently busy after section exits (skip setTimeout on OfflineAudioContext!).
     const isRealtimeCtx = typeof AudioContext !== 'undefined' && this.ctx instanceof AudioContext;
     if (isRealtimeCtx) {
+      const startDelaySec = Math.max(0, now - this.ctx.currentTime);
       const fromSrcRef = fromDeck.sourceNode;
-      const fromCleanupMs = Math.round((dur + cleanupGraceSec) * 1000);
+      const fromCleanupMs = Math.round((startDelaySec + dur + cleanupGraceSec) * 1000);
       fromDeck.cleanupTimer = setTimeout(() => {
         if (fromDeck.sourceNode === fromSrcRef) {
           this.stopDeck(fromDeckId, false);
@@ -2012,7 +2180,7 @@ export class FourDeckWebAudioEngine {
           if (this.decks[layerDeckId]?.sourceNode === layerSrcRef) {
             this.stopDeck(layerDeckId, true);
           }
-        }, Math.round((dur + 0.15) * 1000));
+        }, Math.round((startDelaySec + dur + 0.15) * 1000));
       }
     }
 
@@ -2203,6 +2371,10 @@ export class FourDeckWebAudioEngine {
           ? Math.min(hardCapExit, deck.cueOutSec)
           : hardCapExit;
       const remaining = Math.max(0, targetExit - pos);
+
+      if (this.calibrationMode) {
+        continue;
+      }
 
       // Execute planned Level 3–4 intra-track section jump at breakdown boundary
       if (
@@ -2419,6 +2591,71 @@ export class FourDeckWebAudioEngine {
     this.analyser.getByteTimeDomainData(targetArray);
   }
 
+  public getMasterMeterData(): { rms: number; peak: number } {
+    if (!this.analyser || !this.hasActiveAudio()) {
+      return { rms: 0, peak: 0 };
+    }
+    const samples = new Uint8Array(this.analyser.fftSize);
+    this.analyser.getByteTimeDomainData(samples);
+    let sumSq = 0;
+    let peak = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const v = (samples[i] - 128) / 128;
+      sumSq += v * v;
+      const abs = Math.abs(v);
+      if (abs > peak) peak = abs;
+    }
+    return {
+      rms: Math.sqrt(sumSq / Math.max(1, samples.length)),
+      peak,
+    };
+  }
+
+  public getCurrentTimeSec(): number {
+    return this.ctx?.currentTime ?? 0;
+  }
+
+  public getDeckMusicalMeta(deckId: number): {
+    sections?: TrackSectionMarker[];
+    timingProfile?: TrackTimingProfile | null;
+  } | null {
+    const meta = this.decks[deckId]?.meta;
+    if (!meta) return null;
+    return {
+      sections: meta.sections,
+      timingProfile: meta.timingProfile,
+    };
+  }
+
+  public getDeckDspTelemetry(deckId: number): DeckDspTelemetry | null {
+    const d = this.decks[deckId];
+    if (!d) return null;
+    const now = this.ctx?.currentTime ?? 0;
+    return {
+      deckId: d.deckId,
+      isLoaded: d.buffer !== null,
+      isPlaying: d.isPlaying,
+      isPaused: d.isPaused,
+      transitionTriggered: d.transitionTriggered,
+      positionSec: this.getDeckPositionSec(d, now),
+      durationSec: d.buffer ? d.buffer.duration : 0,
+      playbackRate: d.playbackRate,
+      channelGain: d.channelGain.gain.value,
+      crossfadeGain: d.crossfadeGain.gain.value,
+      eqLowDb: d.eqLow.gain.value,
+      eqMidDb: d.eqMid.gain.value,
+      eqHighDb: d.eqHigh.gain.value,
+      filterType: d.filter.type,
+      filterFreqHz: d.filter.frequency.value,
+      filterQ: d.filter.Q.value,
+      gateGain: d.gateGain.gain.value,
+      echoSend: d.echoSend.gain.value,
+      echoFeedback: d.echoFeedback.gain.value,
+      echoDelaySec: d.echoDelay.delayTime.value,
+      rmsGainFactor: d.rmsGainFactor,
+    };
+  }
+
   public getDeckSnapshots(): WebAudioDeckStatus[] {
     const now = this.ctx?.currentTime ?? 0;
     return this.decks.map((d) => ({
@@ -2428,6 +2665,7 @@ export class FourDeckWebAudioEngine {
       artist: d.meta?.artist ?? null,
       isLoaded: d.buffer !== null,
       isPlaying: d.isPlaying,
+      isPaused: d.isPaused,
       positionSec: this.getDeckPositionSec(d, now),
       durationSec: d.buffer ? d.buffer.duration : 0,
       bpm: d.meta?.bpm ?? null,

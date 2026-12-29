@@ -94,6 +94,29 @@ pub fn stage_1_validate_and_identify(raw_url: &str) -> Result<ParsedYouTubeUrl> 
     parse_youtube_url(raw_url)
 }
 
+pub const CURRENT_LOCAL_ANALYSIS_VERSION: i32 = 5;
+
+/// Strips pre-computed DSP / musical analysis fields from a `GlobalSongMetadata` entry
+/// so DB or Firestore hits act strictly as a song list (identity, URLs, genres, moods)
+/// and every song's musical metadata is computed fresh locally from real audio.
+pub fn strip_to_song_list_only(metadata: &mut GlobalSongMetadata) {
+    metadata.duration_ms = 0;
+    metadata.original_bpm = None;
+    metadata.half_time_bpm = None;
+    metadata.double_time_bpm = None;
+    metadata.bpm_confidence = None;
+    metadata.musical_key = None;
+    metadata.camelot_key = None;
+    metadata.key_confidence = None;
+    metadata.beat_grid_json = None;
+    metadata.phrase_markers_json = None;
+    metadata.overall_energy = None;
+    metadata.danceability = None;
+    metadata.analysis_version = 1;
+    metadata.analysis_confidence = 0.0;
+    metadata.processing_status = "metadata_only".to_string();
+}
+
 /// Stage 2: Existing Metadata Lookup (Local SQLite Catalogue -> Global Cloud Catalogue -> Official oEmbed).
 pub async fn stage_2_lookup_existing_metadata(
     parsed: &ParsedYouTubeUrl,
@@ -101,12 +124,17 @@ pub async fn stage_2_lookup_existing_metadata(
     sync_mgr: &MetadataSyncManager,
     http_client: &reqwest::Client,
 ) -> (GlobalSongMetadata, String) {
-    // 2a. Local SQLite reusable metadata cache (100% offline capable)
-    if let Ok(Some(local_hit)) = db.lookup_global_song_by_video_id(&parsed.video_id) {
-        return (local_hit, "local_cache".to_string());
+    // 2a. Local SQLite lookup: reuse analysis ONLY if analyzed locally with CURRENT_LOCAL_ANALYSIS_VERSION;
+    // otherwise treat as song-list identity only and re-analyze locally from real audio.
+    if let Ok(Some(mut local_hit)) = db.lookup_global_song_by_video_id(&parsed.video_id) {
+        if metadata_has_validated_beatgrid(&local_hit) {
+            return (local_hit, "local_cache".to_string());
+        }
+        strip_to_song_list_only(&mut local_hit);
+        return (local_hit, "song_list_local_pending_analysis".to_string());
     }
 
-    // 2b. Remote Global Shared Song Metadata Catalogue (authenticated engine-only lookup when online)
+    // 2b. Remote Global Catalogue lookup: use strictly as song list (strip remote DSP metadata).
     let lookup_req = CatalogueLookupRequest {
         source_url: Some(parsed.canonical_url.clone()),
         provider_video_id: Some(parsed.video_id.clone()),
@@ -115,8 +143,8 @@ pub async fn stage_2_lookup_existing_metadata(
         version_tag: None,
         duration_ms: None,
     };
-    if let Ok(Some(cloud_hit)) = sync_mgr.lookup_global_song_metadata(&lookup_req).await {
-        // Persist locally so subsequent lookups work offline
+    if let Ok(Some(mut cloud_hit)) = sync_mgr.lookup_global_song_metadata(&lookup_req).await {
+        strip_to_song_list_only(&mut cloud_hit);
         let _ = db.upsert_global_song_metadata(
             &cloud_hit,
             Some((
@@ -125,7 +153,7 @@ pub async fn stage_2_lookup_existing_metadata(
                 &parsed.video_id,
             )),
         );
-        return (cloud_hit, "global_catalogue".to_string());
+        return (cloud_hit, "global_song_list_only".to_string());
     }
 
     // 2c. Official public YouTube oEmbed metadata fallback (title, creator, thumbnail only)
@@ -133,7 +161,7 @@ pub async fn stage_2_lookup_existing_metadata(
     let version_tag = extract_version_tag(&oembed.title);
     let fp = compute_recording_fingerprint(&oembed.title, &oembed.artist, &version_tag);
 
-    // 2d. Secondary catalogue lookup by canonical recording fingerprint (matches same song across alternate video uploads)
+    // 2d. Secondary catalogue lookup by canonical recording fingerprint: song-list identity only.
     let fp_lookup_req = CatalogueLookupRequest {
         source_url: Some(parsed.canonical_url.clone()),
         provider_video_id: Some(parsed.video_id.clone()),
@@ -143,12 +171,12 @@ pub async fn stage_2_lookup_existing_metadata(
         duration_ms: None,
     };
     match sync_mgr.lookup_global_song_metadata(&fp_lookup_req).await {
-        Ok(Some(cloud_hit)) => {
+        Ok(Some(mut cloud_hit)) => {
+            strip_to_song_list_only(&mut cloud_hit);
             info!(
-                "Catalogue HIT for '{} - {}' via recording identity (cross-upload match). Skipping local DSP!",
+                "Catalogue song-list hit for '{} - {}' — keeping DB as song list only; local DSP will run on audio.",
                 cloud_hit.title, cloud_hit.artist
             );
-            // Persist locally so subsequent lookups work offline
             let _ = db.upsert_global_song_metadata(
                 &cloud_hit,
                 Some((
@@ -157,7 +185,7 @@ pub async fn stage_2_lookup_existing_metadata(
                     &parsed.video_id,
                 )),
             );
-            return (cloud_hit, "global_catalogue".to_string());
+            return (cloud_hit, "global_song_list_only".to_string());
         }
         Ok(None) => {
             debug!("Catalogue MISS for '{}' by '{}' (song not in shared catalogue)", oembed.title, oembed.artist);
@@ -355,9 +383,10 @@ pub fn stage_5_local_audio_analysis(file_path: &Path, song_id: &str) -> Result<L
     })
 }
 
-/// Checks whether catalogue metadata already holds a Stage 2 audio-validated beatgrid profile.
+/// Checks whether local SQLite catalogue metadata already holds current-version audio-validated DSP.
 pub fn metadata_has_validated_beatgrid(metadata: &GlobalSongMetadata) -> bool {
-    if !matches!(metadata.processing_status.as_str(), "analyzed" | "verified")
+    if metadata.analysis_version < CURRENT_LOCAL_ANALYSIS_VERSION
+        || !matches!(metadata.processing_status.as_str(), "analyzed" | "verified")
         || metadata.original_bpm.is_none()
         || metadata.camelot_key.is_none()
     {
@@ -393,7 +422,7 @@ pub fn apply_local_analysis_to_metadata(
     metadata.phrase_markers_json = Some(analysis.phrase_markers_json.clone());
     metadata.overall_energy = Some(analysis.overall_energy);
     metadata.danceability = Some(analysis.danceability);
-    metadata.analysis_version = 4;
+    metadata.analysis_version = CURRENT_LOCAL_ANALYSIS_VERSION;
     metadata.analysis_confidence =
         ((analysis.bpm_confidence + analysis.beatgrid_confidence + analysis.key_confidence) / 3.0)
             .clamp(0.0, 1.0);
@@ -618,7 +647,7 @@ mod stage2_pipeline_tests {
             danceability: Some(0.80),
             genre_tags: vec![],
             mood_tags: vec![],
-            analysis_version: 4,
+            analysis_version: CURRENT_LOCAL_ANALYSIS_VERSION,
             analysis_confidence: 0.82,
             processing_status: processing_status.to_string(),
             source_urls: vec![],
@@ -667,5 +696,22 @@ mod stage2_pipeline_tests {
         };
         apply_local_analysis_to_metadata(&mut target, &verified_res);
         assert_eq!(target.processing_status, "verified");
+        assert_eq!(target.analysis_version, CURRENT_LOCAL_ANALYSIS_VERSION);
+
+        // Legacy v2/v4 metadata and stripped cloud metadata never reuse old DSP values
+        let mut stale_v4 = sample_metadata("verified", "verified_bar_structure");
+        stale_v4.analysis_version = 4;
+        assert!(!metadata_has_validated_beatgrid(&stale_v4));
+
+        stale_v4.genre_tags = vec!["punjabi".to_string()];
+        stale_v4.source_urls = vec!["https://www.youtube.com/watch?v=demo1234567".to_string()];
+        strip_to_song_list_only(&mut stale_v4);
+        assert_eq!(stale_v4.title, "Guest Track");
+        assert_eq!(stale_v4.genre_tags, vec!["punjabi".to_string()]);
+        assert_eq!(stale_v4.source_urls.len(), 1);
+        assert!(stale_v4.original_bpm.is_none());
+        assert!(stale_v4.overall_energy.is_none());
+        assert!(stale_v4.beat_grid_json.is_none());
+        assert_eq!(stale_v4.processing_status, "metadata_only");
     }
 }
