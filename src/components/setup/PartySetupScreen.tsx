@@ -105,7 +105,11 @@ const SKILL_LEVELS: {
   },
 ];
 
-export const PartySetupScreen: React.FC = () => {
+interface PartySetupScreenProps {
+  onOpenMixLab?: () => void;
+}
+
+export const PartySetupScreen: React.FC<PartySetupScreenProps> = ({ onOpenMixLab }) => {
   const {
     startPartyExperience,
     helperConnected,
@@ -175,6 +179,16 @@ export const PartySetupScreen: React.FC = () => {
 
         {/* Status Telemetry */}
         <div className="flex items-center gap-3">
+          {onOpenMixLab && (
+            <button
+              type="button"
+              onClick={onOpenMixLab}
+              className="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/50 text-cyan-300 text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer"
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              <span>Mix Lab</span>
+            </button>
+          )}
           {activeRoom && activeRoom.status === 'live' && (
             <button
               onClick={() => setCurrentScreen('live')}
